@@ -75,7 +75,7 @@ jobs:
       # binary it downloads; without cosign on PATH it silently skips that check.
       - name: Install cosign
         if: github.ref_type == 'tag' || steps.tag.outputs.new_tag != ''
-        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       # goreleaser shells out to syft for the SBOMs and fails the whole release
       # if it is missing, after the archives are already built.
       - name: Install syft
@@ -121,7 +121,7 @@ jobs:
           egress-policy: audit
 
       - name: Install cosign
-        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       - name: Download the published artifacts
         run: |
