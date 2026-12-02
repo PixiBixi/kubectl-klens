@@ -1,6 +1,6 @@
 {
-  "updatedAt": "2026-11-02T18:16:10.000Z",
+  "updatedAt": "2026-12-02T23:07:19.000Z",
   "command": "update",
-  "gitHead": "4a0cc2842b8b4a09cbb7bf249b700425c7abf56b",
+  "gitHead": "c0718f60981bfce05d88d110af1b6b760976f0d5",
   "model": "claude-opus-5-5"
 }

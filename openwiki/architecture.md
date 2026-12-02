@@ -117,6 +117,10 @@ only for resources the typed clientset has no scheme for - CRDs such as Argo
 Rollouts, read by `rollouts`, or cert-manager `Certificate`s, read by `certs`.
 `Dynamic` is nil in tests that never touch a CRD, so a view must treat a missing
 dynamic client as "CRD unavailable" rather than dereference it.
+`Metadata metadata.Interface` lists objects without their payload: callers that
+only need Secret names (`ingress`, the `secret` picker) go through
+`kube.ListSecretMeta`, which falls back to the typed client when `Metadata` is
+nil, as it is in tests.
 
 ### Completion (`complete.go`)
 
@@ -156,8 +160,9 @@ that does not set `IgnoresNamespace`. It turns the raw `-n` value into
 `Flags.Namespaces`, and it is strict on purpose - the behaviour it replaces was
 printing an empty table for a typo, which reads as "nothing to report":
 
-- a literal name → one `Get`; `NotFound` and a 403 are reported differently,
-  because "fix your typo" is the wrong advice for a permissions problem;
+- a literal name → one `Get`; `NotFound` is an error, while a 403 trusts the
+  literal, so a user with RBAC only inside their namespace can still run
+  commands (the lists that follow are authoritative);
 - a glob (`*`, `?`, `[`) → one namespace `List` filtered with `path.Match`, and
   an empty match is an error like an unknown name;
 - `-A`, or no `-n` → nothing, no request.
@@ -197,7 +202,7 @@ concurrent `List` per namespace and concatenates. Past `MaxNamespaceFanout` (16)
 it falls back to a single cluster-wide List filtered locally - the constant's
 doc comment carries the measurement that picked 16.
 
-On top of paging, six views push their filter **down to the apiserver** with a
+On top of paging, seven views push their filter **down to the apiserver** with a
 field selector instead of listing everything and filtering in the loop:
 
 | View              | Field selector                                                                             |
@@ -208,6 +213,7 @@ field selector instead of listing everything and filtering in the loop:
 | `node-ips <node>` | `metadata.name=<node>` (only when a node is named)                                         |
 | `certs`           | `type=kubernetes.io/tls` on secrets                                                        |
 | `netpol`          | `status.phase!=Failed,status.phase!=Succeeded`, plus `spec.hostNetwork=false` without `-n` |
+| `max-pods`        | `status.phase!=Failed,status.phase!=Succeeded`                                             |
 
 Pushdown only works for the [field selectors the apiserver actually
 supports](../internal/view/fake_test.go) - `podFields` mirrors the pod set, and
