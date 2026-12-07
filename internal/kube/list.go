@@ -22,14 +22,18 @@ import (
 	"k8s.io/client-go/metadata"
 )
 
+// pager issues one List page. A streaming pager calls onMeta as soon as the
+// page's ListMeta is decoded, before its items; a plain one never calls it.
+type pager[T any] func(o metav1.ListOptions, onMeta func(metav1.ListMeta)) ([]T, metav1.ListMeta, error)
+
 // pageBounded issues one page request while holding a slot in inFlight. The slot
 // is held for the request alone, not for a whole paged walk: paging is
 // sequential per collection, so a walk holding its slot end to end would let a
 // handful of large collections monopolize the bound.
-func pageBounded[T any](page func(metav1.ListOptions) ([]T, metav1.ListMeta, error), opts metav1.ListOptions) ([]T, metav1.ListMeta, error) {
+func pageBounded[T any](page pager[T], opts metav1.ListOptions, onMeta func(metav1.ListMeta)) ([]T, metav1.ListMeta, error) {
 	inFlight <- struct{}{}
 	defer func() { <-inFlight }()
-	return page(opts)
+	return page(opts, onMeta)
 }
 
 // ChunkSize is how many objects each List request asks for. Its job is to stop
@@ -86,29 +90,76 @@ var inFlight = make(chan struct{}, MaxInFlight)
 // returns 410 Gone); that surfaces as an error rather than a silent short read,
 // which is the right outcome for a one-shot CLI that finishes in seconds.
 func listAll[T any](opts metav1.ListOptions, page func(metav1.ListOptions) ([]T, metav1.ListMeta, error)) ([]T, error) {
-	opts.Limit = ChunkSize
-	items, meta, err := pageBounded(page, opts)
-	if err != nil {
-		return nil, err
-	}
-	if meta.Continue == "" {
-		return items, nil
-	}
-	all := items
-	// A paginated response reports how many objects are still to come, so the
-	// accumulator can be sized once instead of doubling its way there.
-	if n := meta.RemainingItemCount; n != nil && *n > 0 {
-		all = make([]T, 0, len(items)+int(*n))
-		all = append(all, items...)
-	}
-	for meta.Continue != "" {
-		opts.Continue = meta.Continue
-		var next []T
-		next, meta, err = pageBounded(page, opts)
-		if err != nil {
-			return nil, err
+	return walk(opts, func(o metav1.ListOptions, _ func(metav1.ListMeta)) ([]T, metav1.ListMeta, error) {
+		return page(o)
+	})
+}
+
+// inflightPage is one page request running in its own goroutine. meta receives
+// the page's ListMeta exactly once - early from a streaming pager, else when the
+// page completes - and res its items.
+type inflightPage[T any] struct {
+	meta chan metav1.ListMeta
+	res  chan pageResult[T]
+}
+
+type pageResult[T any] struct {
+	items []T
+	err   error
+}
+
+func startPage[T any](page pager[T], o metav1.ListOptions) inflightPage[T] {
+	p := inflightPage[T]{meta: make(chan metav1.ListMeta, 1), res: make(chan pageResult[T], 1)}
+	go func() {
+		sent := false
+		items, meta, err := pageBounded(page, o, func(m metav1.ListMeta) {
+			if !sent {
+				sent = true
+				p.meta <- m
+			}
+		})
+		if !sent {
+			p.meta <- meta
 		}
-		all = append(all, next...)
+		p.res <- pageResult[T]{items, err}
+	}()
+	return p
+}
+
+// walk is listAll over a pager. Page N+1 is requested as soon as page N's
+// continue token is known; with a streaming pager that is before N's items are
+// decoded, so fetch and decode overlap instead of alternating.
+func walk[T any](opts metav1.ListOptions, page pager[T]) ([]T, error) {
+	opts.Limit = ChunkSize
+	var (
+		pages [][]T
+		total int
+	)
+	for p := startPage(page, opts); ; {
+		meta := <-p.meta
+		var next inflightPage[T]
+		if meta.Continue != "" {
+			o := opts
+			o.Continue = meta.Continue
+			next = startPage(page, o)
+		}
+		r := <-p.res
+		if r.err != nil {
+			return nil, r.err
+		}
+		pages = append(pages, r.items)
+		total += len(r.items)
+		if next.res == nil {
+			break
+		}
+		p = next
+	}
+	if len(pages) == 1 {
+		return pages[0], nil
+	}
+	all := make([]T, 0, total)
+	for _, items := range pages {
+		all = append(all, items...)
 	}
 	return all, nil
 }
@@ -143,14 +194,14 @@ const MaxNamespaceFanout = 16
 func listScoped[T any, PT interface {
 	*T
 	metav1.Object
-}](s Scope, opts metav1.ListOptions, page func(ns string, o metav1.ListOptions) ([]T, metav1.ListMeta, error)) ([]T, error) {
+}](s Scope, opts metav1.ListOptions, page nsPager[T]) ([]T, error) {
 	names := s.Names()
 	if len(names) <= 1 {
 		ns := ""
 		if len(names) == 1 {
 			ns = names[0]
 		}
-		return listAll(opts, inNamespace(page, ns))
+		return walk(opts, inNamespace(page, ns))
 	}
 	if len(names) > MaxNamespaceFanout {
 		return listWideFiltered[T, PT](s, opts, page)
@@ -159,7 +210,7 @@ func listScoped[T any, PT interface {
 	fns := make([]func() error, len(names))
 	for i, ns := range names {
 		fns[i] = func() (err error) {
-			per[i], err = listAll(opts, inNamespace(page, ns))
+			per[i], err = walk(opts, inNamespace(page, ns))
 			return err
 		}
 	}
@@ -169,9 +220,14 @@ func listScoped[T any, PT interface {
 	return slices.Concat(per...), nil
 }
 
+// nsPager is a pager taking the namespace to list in.
+type nsPager[T any] func(ns string, o metav1.ListOptions, onMeta func(metav1.ListMeta)) ([]T, metav1.ListMeta, error)
+
 // inNamespace binds a namespaced page func to one namespace.
-func inNamespace[T any](page func(ns string, o metav1.ListOptions) ([]T, metav1.ListMeta, error), ns string) func(metav1.ListOptions) ([]T, metav1.ListMeta, error) {
-	return func(o metav1.ListOptions) ([]T, metav1.ListMeta, error) { return page(ns, o) }
+func inNamespace[T any](page nsPager[T], ns string) pager[T] {
+	return func(o metav1.ListOptions, onMeta func(metav1.ListMeta)) ([]T, metav1.ListMeta, error) {
+		return page(ns, o, onMeta)
+	}
 }
 
 // Concurrent runs independent calls in parallel and returns the first non-nil
@@ -195,8 +251,8 @@ func Concurrent(fns ...func() error) error {
 func listWideFiltered[T any, PT interface {
 	*T
 	metav1.Object
-}](s Scope, opts metav1.ListOptions, page func(ns string, o metav1.ListOptions) ([]T, metav1.ListMeta, error)) ([]T, error) {
-	all, err := listAll(opts, inNamespace(page, ""))
+}](s Scope, opts metav1.ListOptions, page nsPager[T]) ([]T, error) {
+	all, err := walk(opts, inNamespace(page, ""))
 	if err != nil {
 		return nil, err
 	}
@@ -250,8 +306,19 @@ func scoped[T any, PT interface {
 	*T
 	metav1.Object
 }, L pageMeta, I lister[L]](ctx context.Context, s Scope, opts metav1.ListOptions, at func(string) I, items func(L) []T) ([]T, error) {
-	return listScoped[T, PT](s, opts, func(ns string, o metav1.ListOptions) ([]T, metav1.ListMeta, error) {
+	return listScoped[T, PT](s, opts, func(ns string, o metav1.ListOptions, _ func(metav1.ListMeta)) ([]T, metav1.ListMeta, error) {
 		return fetch(ctx, at(ns), items, o)
+	})
+}
+
+// typedScoped is scoped for a built-in kind: through the streaming protobuf
+// decoder when raw is a real REST client, through the typed client otherwise.
+func typedScoped[T any, PT protoItem[T], L pageMeta, I lister[L]](ctx context.Context, s Scope, opts metav1.ListOptions, raw rawSource, at func(string) I, items func(L) []T) ([]T, error) {
+	if !raw.usable() {
+		return scoped[T, PT](ctx, s, opts, at, items)
+	}
+	return listScoped[T, PT](s, opts, func(ns string, o metav1.ListOptions, onMeta func(metav1.ListMeta)) ([]T, metav1.ListMeta, error) {
+		return rawPage[T, PT](ctx, raw, ns, o, onMeta)
 	})
 }
 
@@ -262,19 +329,32 @@ func cluster[T any, L pageMeta, I lister[L]](ctx context.Context, l I, opts meta
 	})
 }
 
-// ListPods returns every pod in scope matching opts.
+// typedCluster is cluster for a built-in kind, streaming like typedScoped.
+func typedCluster[T any, PT protoItem[T], L pageMeta, I lister[L]](ctx context.Context, raw rawSource, l I, opts metav1.ListOptions, items func(L) []T) ([]T, error) {
+	if !raw.usable() {
+		return cluster(ctx, l, opts, items)
+	}
+	return walk(opts, func(o metav1.ListOptions, onMeta func(metav1.ListMeta)) ([]T, metav1.ListMeta, error) {
+		return rawPage[T, PT](ctx, raw, "", o, onMeta)
+	})
+}
+
+// ListPods returns every pod in scope matching opts. Pods come back lean: a
+// container's Env holds only the entries with a ValueFrom, and only that field
+// (see decodePod). A view needing env names or values must extend decodePod.
 func ListPods(ctx context.Context, c kubernetes.Interface, s Scope, opts metav1.ListOptions) ([]corev1.Pod, error) {
-	return scoped(ctx, s, opts, c.CoreV1().Pods, func(l *corev1.PodList) []corev1.Pod { return l.Items })
+	raw := rawSource{c.CoreV1().RESTClient(), "pods"}
+	return typedScoped(ctx, s, opts, raw, c.CoreV1().Pods, func(l *corev1.PodList) []corev1.Pod { return l.Items })
 }
 
 // ListNodes returns every node matching opts.
 func ListNodes(ctx context.Context, c kubernetes.Interface, opts metav1.ListOptions) ([]corev1.Node, error) {
-	return cluster(ctx, c.CoreV1().Nodes(), opts, func(l *corev1.NodeList) []corev1.Node { return l.Items })
+	return typedCluster(ctx, rawSource{c.CoreV1().RESTClient(), "nodes"}, c.CoreV1().Nodes(), opts, func(l *corev1.NodeList) []corev1.Node { return l.Items })
 }
 
 // ListSecrets returns every secret in scope matching opts.
 func ListSecrets(ctx context.Context, c kubernetes.Interface, s Scope, opts metav1.ListOptions) ([]corev1.Secret, error) {
-	return scoped(ctx, s, opts, c.CoreV1().Secrets, func(l *corev1.SecretList) []corev1.Secret { return l.Items })
+	return typedScoped(ctx, s, opts, rawSource{c.CoreV1().RESTClient(), "secrets"}, c.CoreV1().Secrets, func(l *corev1.SecretList) []corev1.Secret { return l.Items })
 }
 
 // ListSecretMeta returns the metadata of every secret in scope, without data:
@@ -300,17 +380,17 @@ func ListSecretMeta(ctx context.Context, c Clients, s Scope, opts metav1.ListOpt
 
 // ListServices returns every service in scope matching opts.
 func ListServices(ctx context.Context, c kubernetes.Interface, s Scope, opts metav1.ListOptions) ([]corev1.Service, error) {
-	return scoped(ctx, s, opts, c.CoreV1().Services, func(l *corev1.ServiceList) []corev1.Service { return l.Items })
+	return typedScoped(ctx, s, opts, rawSource{c.CoreV1().RESTClient(), "services"}, c.CoreV1().Services, func(l *corev1.ServiceList) []corev1.Service { return l.Items })
 }
 
 // ListPodDisruptionBudgets returns every PDB in scope matching opts.
 func ListPodDisruptionBudgets(ctx context.Context, c kubernetes.Interface, s Scope, opts metav1.ListOptions) ([]policyv1.PodDisruptionBudget, error) {
-	return scoped(ctx, s, opts, c.PolicyV1().PodDisruptionBudgets, func(l *policyv1.PodDisruptionBudgetList) []policyv1.PodDisruptionBudget { return l.Items })
+	return typedScoped(ctx, s, opts, rawSource{c.PolicyV1().RESTClient(), "poddisruptionbudgets"}, c.PolicyV1().PodDisruptionBudgets, func(l *policyv1.PodDisruptionBudgetList) []policyv1.PodDisruptionBudget { return l.Items })
 }
 
 // ListHorizontalPodAutoscalers returns every HPA in scope matching opts.
 func ListHorizontalPodAutoscalers(ctx context.Context, c kubernetes.Interface, s Scope, opts metav1.ListOptions) ([]autoscalingv2.HorizontalPodAutoscaler, error) {
-	return scoped(ctx, s, opts, c.AutoscalingV2().HorizontalPodAutoscalers, func(l *autoscalingv2.HorizontalPodAutoscalerList) []autoscalingv2.HorizontalPodAutoscaler {
+	return typedScoped(ctx, s, opts, rawSource{c.AutoscalingV2().RESTClient(), "horizontalpodautoscalers"}, c.AutoscalingV2().HorizontalPodAutoscalers, func(l *autoscalingv2.HorizontalPodAutoscalerList) []autoscalingv2.HorizontalPodAutoscaler {
 		return l.Items
 	})
 }
@@ -319,22 +399,22 @@ func ListHorizontalPodAutoscalers(ctx context.Context, c kubernetes.Interface, s
 // EndpointSlices, not the legacy Endpoints object: they carry the per-endpoint
 // ready/terminating conditions this needs, and Endpoints is deprecated.
 func ListEndpointSlices(ctx context.Context, c kubernetes.Interface, s Scope, opts metav1.ListOptions) ([]discoveryv1.EndpointSlice, error) {
-	return scoped(ctx, s, opts, c.DiscoveryV1().EndpointSlices, func(l *discoveryv1.EndpointSliceList) []discoveryv1.EndpointSlice { return l.Items })
+	return typedScoped(ctx, s, opts, rawSource{c.DiscoveryV1().RESTClient(), "endpointslices"}, c.DiscoveryV1().EndpointSlices, func(l *discoveryv1.EndpointSliceList) []discoveryv1.EndpointSlice { return l.Items })
 }
 
 // ListDeployments returns every Deployment in scope matching opts.
 func ListDeployments(ctx context.Context, c kubernetes.Interface, s Scope, opts metav1.ListOptions) ([]appsv1.Deployment, error) {
-	return scoped(ctx, s, opts, c.AppsV1().Deployments, func(l *appsv1.DeploymentList) []appsv1.Deployment { return l.Items })
+	return typedScoped(ctx, s, opts, rawSource{c.AppsV1().RESTClient(), "deployments"}, c.AppsV1().Deployments, func(l *appsv1.DeploymentList) []appsv1.Deployment { return l.Items })
 }
 
 // ListStatefulSets returns every StatefulSet in scope matching opts.
 func ListStatefulSets(ctx context.Context, c kubernetes.Interface, s Scope, opts metav1.ListOptions) ([]appsv1.StatefulSet, error) {
-	return scoped(ctx, s, opts, c.AppsV1().StatefulSets, func(l *appsv1.StatefulSetList) []appsv1.StatefulSet { return l.Items })
+	return typedScoped(ctx, s, opts, rawSource{c.AppsV1().RESTClient(), "statefulsets"}, c.AppsV1().StatefulSets, func(l *appsv1.StatefulSetList) []appsv1.StatefulSet { return l.Items })
 }
 
 // ListDaemonSets returns every DaemonSet in scope matching opts.
 func ListDaemonSets(ctx context.Context, c kubernetes.Interface, s Scope, opts metav1.ListOptions) ([]appsv1.DaemonSet, error) {
-	return scoped(ctx, s, opts, c.AppsV1().DaemonSets, func(l *appsv1.DaemonSetList) []appsv1.DaemonSet { return l.Items })
+	return typedScoped(ctx, s, opts, rawSource{c.AppsV1().RESTClient(), "daemonsets"}, c.AppsV1().DaemonSets, func(l *appsv1.DaemonSetList) []appsv1.DaemonSet { return l.Items })
 }
 
 // ListCustom returns every object of a custom resource in scope through the
@@ -353,52 +433,52 @@ func ListCustom(ctx context.Context, d dynamic.Interface, gvr schema.GroupVersio
 
 // ListIngresses returns every Ingress in scope matching opts.
 func ListIngresses(ctx context.Context, c kubernetes.Interface, s Scope, opts metav1.ListOptions) ([]networkingv1.Ingress, error) {
-	return scoped(ctx, s, opts, c.NetworkingV1().Ingresses, func(l *networkingv1.IngressList) []networkingv1.Ingress { return l.Items })
+	return typedScoped(ctx, s, opts, rawSource{c.NetworkingV1().RESTClient(), "ingresses"}, c.NetworkingV1().Ingresses, func(l *networkingv1.IngressList) []networkingv1.Ingress { return l.Items })
 }
 
 // ListNamespaces returns every namespace matching opts.
 func ListNamespaces(ctx context.Context, c kubernetes.Interface, opts metav1.ListOptions) ([]corev1.Namespace, error) {
-	return cluster(ctx, c.CoreV1().Namespaces(), opts, func(l *corev1.NamespaceList) []corev1.Namespace { return l.Items })
+	return typedCluster(ctx, rawSource{c.CoreV1().RESTClient(), "namespaces"}, c.CoreV1().Namespaces(), opts, func(l *corev1.NamespaceList) []corev1.Namespace { return l.Items })
 }
 
 // ListPersistentVolumeClaims returns every PVC in scope matching opts.
 func ListPersistentVolumeClaims(ctx context.Context, c kubernetes.Interface, s Scope, opts metav1.ListOptions) ([]corev1.PersistentVolumeClaim, error) {
-	return scoped(ctx, s, opts, c.CoreV1().PersistentVolumeClaims, func(l *corev1.PersistentVolumeClaimList) []corev1.PersistentVolumeClaim { return l.Items })
+	return typedScoped(ctx, s, opts, rawSource{c.CoreV1().RESTClient(), "persistentvolumeclaims"}, c.CoreV1().PersistentVolumeClaims, func(l *corev1.PersistentVolumeClaimList) []corev1.PersistentVolumeClaim { return l.Items })
 }
 
 // ListConfigMaps returns every ConfigMap in scope matching opts.
 func ListConfigMaps(ctx context.Context, c kubernetes.Interface, s Scope, opts metav1.ListOptions) ([]corev1.ConfigMap, error) {
-	return scoped(ctx, s, opts, c.CoreV1().ConfigMaps, func(l *corev1.ConfigMapList) []corev1.ConfigMap { return l.Items })
+	return typedScoped(ctx, s, opts, rawSource{c.CoreV1().RESTClient(), "configmaps"}, c.CoreV1().ConfigMaps, func(l *corev1.ConfigMapList) []corev1.ConfigMap { return l.Items })
 }
 
 // ListServiceAccounts returns every ServiceAccount in scope matching opts.
 func ListServiceAccounts(ctx context.Context, c kubernetes.Interface, s Scope, opts metav1.ListOptions) ([]corev1.ServiceAccount, error) {
-	return scoped(ctx, s, opts, c.CoreV1().ServiceAccounts, func(l *corev1.ServiceAccountList) []corev1.ServiceAccount { return l.Items })
+	return typedScoped(ctx, s, opts, rawSource{c.CoreV1().RESTClient(), "serviceaccounts"}, c.CoreV1().ServiceAccounts, func(l *corev1.ServiceAccountList) []corev1.ServiceAccount { return l.Items })
 }
 
 // ListJobs returns every Job in scope matching opts.
 func ListJobs(ctx context.Context, c kubernetes.Interface, s Scope, opts metav1.ListOptions) ([]batchv1.Job, error) {
-	return scoped(ctx, s, opts, c.BatchV1().Jobs, func(l *batchv1.JobList) []batchv1.Job { return l.Items })
+	return typedScoped(ctx, s, opts, rawSource{c.BatchV1().RESTClient(), "jobs"}, c.BatchV1().Jobs, func(l *batchv1.JobList) []batchv1.Job { return l.Items })
 }
 
 // ListCronJobs returns every CronJob in scope matching opts.
 func ListCronJobs(ctx context.Context, c kubernetes.Interface, s Scope, opts metav1.ListOptions) ([]batchv1.CronJob, error) {
-	return scoped(ctx, s, opts, c.BatchV1().CronJobs, func(l *batchv1.CronJobList) []batchv1.CronJob { return l.Items })
+	return typedScoped(ctx, s, opts, rawSource{c.BatchV1().RESTClient(), "cronjobs"}, c.BatchV1().CronJobs, func(l *batchv1.CronJobList) []batchv1.CronJob { return l.Items })
 }
 
 // ListPersistentVolumes returns every PersistentVolume matching opts.
 // Cluster-scoped: callers holding only namespace rights must tolerate the error.
 func ListPersistentVolumes(ctx context.Context, c kubernetes.Interface, opts metav1.ListOptions) ([]corev1.PersistentVolume, error) {
-	return cluster(ctx, c.CoreV1().PersistentVolumes(), opts, func(l *corev1.PersistentVolumeList) []corev1.PersistentVolume { return l.Items })
+	return typedCluster(ctx, rawSource{c.CoreV1().RESTClient(), "persistentvolumes"}, c.CoreV1().PersistentVolumes(), opts, func(l *corev1.PersistentVolumeList) []corev1.PersistentVolume { return l.Items })
 }
 
 // ListStorageClasses returns every StorageClass matching opts. Cluster-scoped:
 // callers holding only namespace rights must tolerate the error.
 func ListStorageClasses(ctx context.Context, c kubernetes.Interface, opts metav1.ListOptions) ([]storagev1.StorageClass, error) {
-	return cluster(ctx, c.StorageV1().StorageClasses(), opts, func(l *storagev1.StorageClassList) []storagev1.StorageClass { return l.Items })
+	return typedCluster(ctx, rawSource{c.StorageV1().RESTClient(), "storageclasses"}, c.StorageV1().StorageClasses(), opts, func(l *storagev1.StorageClassList) []storagev1.StorageClass { return l.Items })
 }
 
 // ListNetworkPolicies returns every NetworkPolicy in scope matching opts.
 func ListNetworkPolicies(ctx context.Context, c kubernetes.Interface, s Scope, opts metav1.ListOptions) ([]networkingv1.NetworkPolicy, error) {
-	return scoped(ctx, s, opts, c.NetworkingV1().NetworkPolicies, func(l *networkingv1.NetworkPolicyList) []networkingv1.NetworkPolicy { return l.Items })
+	return typedScoped(ctx, s, opts, rawSource{c.NetworkingV1().RESTClient(), "networkpolicies"}, c.NetworkingV1().NetworkPolicies, func(l *networkingv1.NetworkPolicyList) []networkingv1.NetworkPolicy { return l.Items })
 }

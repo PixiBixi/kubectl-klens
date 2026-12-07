@@ -67,6 +67,11 @@ paid only on the path that has rows, which narrowing then more than refunds.
 case that is slower than before, ~52ms against ~34ms, and it is not a real
 cluster state.
 
+`pvc-unused` follows the same pattern through the same `podsForClaims`: claims
+first, then pods only in the namespaces holding one, none at all without a
+claim. On kwok (6400 pods, 40 claims), interleaved runs: 237 ms / 236 ms CPU /
+128 MiB down to 52 ms / 73 ms / 63 MiB.
+
 **Narrow with `-n <glob>`.** The same lever, handed to the user: `-n 'be-*'`
 expands to the matched namespaces and issues one List each instead of a
 cluster-wide one. Measured on the bench shape (6500 pods over 40 namespaces),
@@ -157,6 +162,59 @@ collection, and 4000 is past the knee.
 
 `TestChunkSizeBounded` and `TestListAllUsesChunkSize` pin the two
 properties that matter: the limit is set, and it reaches the request.
+
+## Streaming decode and page prefetch
+
+Built-in kinds are not listed through the typed clientset's `List` but through
+`rawPage` (`internal/kube/wire.go`): one GET on the group's REST client, the
+protobuf body decoded as it arrives. Three things the typed path cannot do:
+
+- **No body copy.** client-go reads the whole body (`io.ReadAll`), copies it
+  into a `runtime.Unknown`, then decodes. The stream path reads one item at a
+  time into a reused buffer (gogo copies every string out of it).
+- **Prefetch.** The ListMeta sits at the head of the body, so page N+1 is
+  requested as soon as page N's continue token is decoded (`walk` in
+  `list.go`): fetch and decode overlap, and the pages decode in parallel.
+- **Pruning.** `metadata.managedFields` is skipped on the wire, never
+  allocated. No view reads it.
+
+A non-protobuf answer falls back to `encoding/json`; a non-2xx keeps
+client-go's error (`Stream` decodes the `Status`). The fake clientset has no
+REST client, so tests take the typed path (`rawSource.usable`).
+
+Measured on kwok (6400 pods, hyperfine 20 runs, p50 wall / CPU / peak RSS):
+
+| Command            | before                    | after                     |
+| ------------------ | ------------------------- | ------------------------- |
+| `reqlim -A`        | 406 ms / 272 ms / 278 MiB | 250 ms / 272 ms / 172 MiB |
+| `unused-config -A` | 413 ms / 315 ms / 275 MiB | 252 ms / 297 ms / 175 MiB |
+| `nodes`            | 42 ms / 20 ms / 33 MiB    | 39 ms / 17 ms / 33 MiB    |
+
+Pods go one step further (`decodePod`): a container keeps only the env entries
+with a `valueFrom`, and of those only the `valueFrom`, which is all
+`unused-config` (the one reader of `Env`) looks at. Env is the bulk of a typical
+pod spec; on the kwok pods (25 plain vars per container), `reqlim -A` went from
+250 ms / 272 ms / 172 MiB to 244 ms / 245 ms / 131 MiB.
+
+## GC percent
+
+`main` sets `debug.SetGCPercent(400)` unless `GOGC` is in the environment.
+Once lists stream, klens allocates little garbage: nearly every byte is a
+decoded object kept until the table is printed, so each GC cycle mostly
+re-marks live data. Interleaved runs on kwok, `reqlim -A`, 20 rounds:
+
+| GC setting                   | p50 wall | CPU    | peak RSS |
+| ---------------------------- | -------- | ------ | -------- |
+| default (100)                | 251 ms   | 241 ms | 131 MiB  |
+| 200                          | 247 ms   | 221 ms | 129 MiB  |
+| 400 (kept)                   | 244 ms   | 197 ms | 135 MiB  |
+| off                          | 245 ms   | 172 ms | 145 MiB  |
+| off + `GOMEMLIMIT=256MiB`    | 239 ms   | 171 ms | 145 MiB  |
+
+Wall clock does not move (the apiserver bounds it); CPU drops 18% for 3% RSS.
+`nodes` loses its one startup cycle: 28 -> 23 ms CPU. `off` plus a memory
+limit was rejected: past the limit (a large cluster) the GC runs back to back,
+up to half the CPU, a cliff that 400 does not have.
 
 ## The shared render path
 

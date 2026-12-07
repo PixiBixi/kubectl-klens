@@ -33,10 +33,16 @@ func PvcUnused(ctx context.Context, c kube.Clients, f kube.Flags, args []string,
 	err := kube.Concurrent(
 		func() (err error) {
 			pvcs, err = kube.ListPersistentVolumeClaims(ctx, c, scope, metav1.ListOptions{})
-			return err
-		},
-		func() (err error) {
-			pods, err = kube.ListPods(ctx, c, scope, metav1.ListOptions{})
+			if err != nil || len(pvcs) == 0 {
+				return err
+			}
+			// Pods only where the claims are, as pvc-resize does: most namespaces
+			// hold none, and the pod list is the bulk of the bytes.
+			namespaces := map[string]bool{}
+			for i := range pvcs {
+				namespaces[pvcs[i].Namespace] = true
+			}
+			pods, err = podsForClaims(ctx, c, scope, namespaces)
 			return err
 		},
 		func() (err error) {

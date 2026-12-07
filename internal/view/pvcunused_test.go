@@ -3,6 +3,7 @@ package view
 import (
 	"bytes"
 	"context"
+	"slices"
 	"strings"
 	"testing"
 
@@ -118,6 +119,40 @@ func TestPvcUnusedCountsTerminatingPods(t *testing.T) {
 	}
 	if strings.Contains(buf.String(), "data") {
 		t.Fatalf("a claim held by a terminating pod is still in use:\n%s", buf.String())
+	}
+}
+
+// TestPvcUnusedNarrowsPodList locks the lazy pod list: none without claims, and
+// only the claims' namespaces once there are some.
+func TestPvcUnusedNarrowsPodList(t *testing.T) {
+	c := fake.NewClientset(podMounting("noise", "other", "x"))
+	if err := PvcUnused(context.Background(), clients(c), kube.Flags{}, nil, &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(listedResources(c), "pods") {
+		t.Errorf("pods listed with no claim in scope: %v", listedResources(c))
+	}
+
+	c = fake.NewClientset(
+		pvcFor("data", "app", "standard", "10Gi", corev1.ClaimBound),
+		podMounting("web", "app", "data"),
+		podMounting("noise", "other", "x"),
+	)
+	var buf bytes.Buffer
+	if err := PvcUnused(context.Background(), clients(c), kube.Flags{}, nil, &buf); err != nil {
+		t.Fatal(err)
+	}
+	var scopes []string
+	for _, a := range c.Actions() {
+		if a.GetVerb() == "list" && a.GetResource().Resource == "pods" {
+			scopes = append(scopes, a.GetNamespace())
+		}
+	}
+	if !slices.Equal(scopes, []string{"app"}) {
+		t.Errorf("pod lists scoped to %v, want [app] only", scopes)
+	}
+	if strings.Contains(buf.String(), "ORPHAN") {
+		t.Errorf("the mounted claim must not be listed:\n%s", buf.String())
 	}
 }
 

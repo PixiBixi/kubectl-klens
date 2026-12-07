@@ -185,11 +185,18 @@ or nothing.
 `kube.List<Kind>` wrapper per resource kind (`ListPods`, `ListNodes`,
 `ListServices`, `ListIngresses`, `ListConfigMaps`, ... - `list.go` is the
 inventory, plus `ListCustom` for a dynamic-client GVR). Each is one line over the
-generic `scoped` (namespaced) or `cluster` pager, which read the paging fields
-through the `GetContinue`/`GetRemainingItemCount` accessors every list type
-exposes, and feed a generic `listAll` that sets `Limit = ChunkSize` (2000;
-see its doc comment for why not kubectl's 500) and follows the server's
-`continue` token until it stops handing one out.
+generic `typedScoped` (namespaced) or `typedCluster` pager, which feed a
+generic `walk` that sets `Limit = ChunkSize` (2000; see its doc comment for
+why not kubectl's 500) and follows the server's `continue` token until it
+stops handing one out. Built-in kinds stream: `rawPage` (`wire.go`) issues the
+GET on the group's REST client and decodes the protobuf body item by item,
+dropping `metadata.managedFields` (and, for pods, every env entry without a
+`valueFrom`: `decodePod` - extend it before a view reads env names or values),
+and `walk` requests the next page as soon as
+the current one's ListMeta is decoded (see
+[performance](performance.md#streaming-decode-and-page-prefetch)). With a fake
+clientset (no REST client), and for `ListCustom`/`ListSecretMeta`, they fall
+back to the client's own `List` through `scoped`/`cluster`.
 An unlimited `List` makes the apiserver materialize the whole collection in one
 response, which spikes memory on both ends on a cluster with tens of thousands
 of pods. Paging stays an implementation detail: callers get the full slice, and
