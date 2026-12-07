@@ -185,6 +185,12 @@ Measured on kwok (6400 pods, hyperfine 20 runs, p50 wall / CPU / peak RSS):
 | `unused-config -A` | 413 ms / 315 ms / 275 MiB | 252 ms / 297 ms / 175 MiB |
 | `nodes`            | 42 ms / 20 ms / 33 MiB    | 39 ms / 17 ms / 33 MiB    |
 
+Pods go one step further (`decodePod`): a container keeps only the env entries
+with a `valueFrom`, and of those only the `valueFrom`, which is all
+`unused-config` (the one reader of `Env`) looks at. Env is the bulk of a typical
+pod spec; on the kwok pods (25 plain vars per container), `reqlim -A` went from
+250 ms / 272 ms / 172 MiB to 244 ms / 245 ms / 131 MiB.
+
 ## The shared render path
 
 `Table` is on the hot path of all 37 commands, so it is worth keeping tight:

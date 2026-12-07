@@ -339,7 +339,9 @@ func typedCluster[T any, PT protoItem[T], L pageMeta, I lister[L]](ctx context.C
 	})
 }
 
-// ListPods returns every pod in scope matching opts.
+// ListPods returns every pod in scope matching opts. Pods come back lean: a
+// container's Env holds only the entries with a ValueFrom, and only that field
+// (see decodePod). A view needing env names or values must extend decodePod.
 func ListPods(ctx context.Context, c kubernetes.Interface, s Scope, opts metav1.ListOptions) ([]corev1.Pod, error) {
 	raw := rawSource{c.CoreV1().RESTClient(), "pods"}
 	return typedScoped(ctx, s, opts, raw, c.CoreV1().Pods, func(l *corev1.PodList) []corev1.Pod { return l.Items })

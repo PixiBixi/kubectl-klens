@@ -10,6 +10,7 @@ import (
 	"io"
 	"math"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
@@ -144,9 +145,12 @@ func decodeListFields[T any, PT protoItem[T]](d *wireReader, n int, limit int64,
 }
 
 // decodeItem unmarshals one object, minus the fields no view reads (see
-// decodeMeta). Fields are handed to gogo in contiguous runs, which
+// decodeMeta, decodePod). Fields are handed to gogo in contiguous runs, which
 // merge exactly as one Unmarshal of the whole message would.
 func decodeItem[T any, PT protoItem[T]](obj *T, b []byte) error {
+	if p, ok := any(obj).(*corev1.Pod); ok {
+		return decodePod(p, b)
+	}
 	om, ok := any(PT(obj)).(metav1.ObjectMetaAccessor)
 	if !ok {
 		return PT(obj).Unmarshal(b)
@@ -166,6 +170,65 @@ func isTag1(tag uint64) bool { return tag == 1 }
 // largest part of most objects' metadata.
 func decodeMeta(m *metav1.ObjectMeta, b []byte) error {
 	return splitFields(b, m.Unmarshal, func(tag uint64) bool { return tag == 17 }, nil)
+}
+
+// decodePod is the leanest decode, pods being the largest list by far. Beyond
+// managedFields it keeps only env entries with a valueFrom, and of those only
+// the valueFrom: unused-config is the one reader of Env and reads nothing else.
+func decodePod(p *corev1.Pod, b []byte) error {
+	return splitFields(b, p.Unmarshal, func(tag uint64) bool { return tag <= 2 }, func(tag uint64, f []byte) error {
+		if tag == 1 {
+			return decodeMeta(&p.ObjectMeta, f)
+		}
+		return decodePodSpec(&p.Spec, f)
+	})
+}
+
+func decodePodSpec(s *corev1.PodSpec, b []byte) error {
+	return splitFields(b, s.Unmarshal, func(tag uint64) bool { return tag == 2 || tag == 20 }, func(tag uint64, f []byte) error {
+		list := &s.Containers
+		if tag == 20 {
+			list = &s.InitContainers
+		}
+		*list = append(*list, corev1.Container{})
+		return decodeContainer(&(*list)[len(*list)-1], f)
+	})
+}
+
+func decodeContainer(c *corev1.Container, b []byte) error {
+	return splitFields(b, c.Unmarshal, func(tag uint64) bool { return tag == 7 }, func(_ uint64, env []byte) error {
+		from, err := fieldPayload(env, 3) // EnvVar.valueFrom
+		if err != nil || from == nil {
+			return err
+		}
+		src := &corev1.EnvVarSource{}
+		if err := src.Unmarshal(from); err != nil {
+			return err
+		}
+		c.Env = append(c.Env, corev1.EnvVar{ValueFrom: src})
+		return nil
+	})
+}
+
+// fieldPayload returns the payload of the last occurrence of tag in b, nil if
+// absent.
+func fieldPayload(b []byte, tag uint64) ([]byte, error) {
+	var found []byte
+	for i := 0; i < len(b); {
+		key, n := uvarint(b[i:])
+		if n <= 0 {
+			return nil, errTruncated
+		}
+		end, payload, err := fieldExtent(b, i+n, key&7)
+		if err != nil {
+			return nil, err
+		}
+		if key>>3 == tag {
+			found = b[payload:end]
+		}
+		i = end
+	}
+	return found, nil
 }
 
 // splitFields walks the top-level fields of a message. A field pick selects goes

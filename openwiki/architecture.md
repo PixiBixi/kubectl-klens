@@ -190,7 +190,9 @@ generic `walk` that sets `Limit = ChunkSize` (2000; see its doc comment for
 why not kubectl's 500) and follows the server's `continue` token until it
 stops handing one out. Built-in kinds stream: `rawPage` (`wire.go`) issues the
 GET on the group's REST client and decodes the protobuf body item by item,
-dropping `metadata.managedFields`, and `walk` requests the next page as soon as
+dropping `metadata.managedFields` (and, for pods, every env entry without a
+`valueFrom`: `decodePod` - extend it before a view reads env names or values),
+and `walk` requests the next page as soon as
 the current one's ListMeta is decoded (see
 [performance](performance.md#streaming-decode-and-page-prefetch)). With a fake
 clientset (no REST client), and for `ListCustom`/`ListSecretMeta`, they fall

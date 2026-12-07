@@ -34,7 +34,8 @@ func encodeProto(t *testing.T, obj runtime.Object) []byte {
 
 var managed = []metav1.ManagedFieldsEntry{{Manager: "kubectl", Operation: "Apply", FieldsV1: metav1.NewFieldsV1(`{"f:spec":{}}`)}}
 
-// fullPod carries every field the pruning touches, plus neighbours it must keep.
+// fullPod carries every field the pod pruning touches, plus neighbours it must
+// keep.
 func fullPod(i int) corev1.Pod {
 	cmRef := &corev1.EnvVarSource{ConfigMapKeyRef: &corev1.ConfigMapKeySelector{
 		Name: "cm-" + strconv.Itoa(i), Key: "k",
@@ -69,10 +70,15 @@ func fullPod(i int) corev1.Pod {
 	}
 }
 
-// leanPod is fullPod as the streaming decode must return it.
+// leanPod is fullPod as decodePod must return it.
 func leanPod(i int) corev1.Pod {
 	p := fullPod(i)
 	p.ManagedFields = nil
+	for _, list := range [][]corev1.Container{p.Spec.InitContainers, p.Spec.Containers} {
+		for j := range list {
+			list[j].Env = []corev1.EnvVar{{ValueFrom: list[j].Env[1].ValueFrom}}
+		}
+	}
 	return p
 }
 
