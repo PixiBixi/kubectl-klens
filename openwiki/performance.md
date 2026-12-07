@@ -67,6 +67,11 @@ paid only on the path that has rows, which narrowing then more than refunds.
 case that is slower than before, ~52ms against ~34ms, and it is not a real
 cluster state.
 
+`pvc-unused` follows the same pattern through the same `podsForClaims`: claims
+first, then pods only in the namespaces holding one, none at all without a
+claim. On kwok (6400 pods, 40 claims), interleaved runs: 237 ms / 236 ms CPU /
+128 MiB down to 52 ms / 73 ms / 63 MiB.
+
 **Narrow with `-n <glob>`.** The same lever, handed to the user: `-n 'be-*'`
 expands to the matched namespaces and issues one List each instead of a
 cluster-wide one. Measured on the bench shape (6500 pods over 40 namespaces),
