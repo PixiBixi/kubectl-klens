@@ -191,6 +191,26 @@ with a `valueFrom`, and of those only the `valueFrom`, which is all
 pod spec; on the kwok pods (25 plain vars per container), `reqlim -A` went from
 250 ms / 272 ms / 172 MiB to 244 ms / 245 ms / 131 MiB.
 
+## GC percent
+
+`main` sets `debug.SetGCPercent(400)` unless `GOGC` is in the environment.
+Once lists stream, klens allocates little garbage: nearly every byte is a
+decoded object kept until the table is printed, so each GC cycle mostly
+re-marks live data. Interleaved runs on kwok, `reqlim -A`, 20 rounds:
+
+| GC setting                   | p50 wall | CPU    | peak RSS |
+| ---------------------------- | -------- | ------ | -------- |
+| default (100)                | 251 ms   | 241 ms | 131 MiB  |
+| 200                          | 247 ms   | 221 ms | 129 MiB  |
+| 400 (kept)                   | 244 ms   | 197 ms | 135 MiB  |
+| off                          | 245 ms   | 172 ms | 145 MiB  |
+| off + `GOMEMLIMIT=256MiB`    | 239 ms   | 171 ms | 145 MiB  |
+
+Wall clock does not move (the apiserver bounds it); CPU drops 18% for 3% RSS.
+`nodes` loses its one startup cycle: 28 -> 23 ms CPU. `off` plus a memory
+limit was rejected: past the limit (a large cluster) the GC runs back to back,
+up to half the CPU, a cliff that 400 does not have.
+
 ## The shared render path
 
 `Table` is on the hot path of all 37 commands, so it is worth keeping tight:
