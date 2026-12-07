@@ -158,6 +158,33 @@ collection, and 4000 is past the knee.
 `TestChunkSizeBounded` and `TestListAllUsesChunkSize` pin the two
 properties that matter: the limit is set, and it reaches the request.
 
+## Streaming decode and page prefetch
+
+Built-in kinds are not listed through the typed clientset's `List` but through
+`rawPage` (`internal/kube/wire.go`): one GET on the group's REST client, the
+protobuf body decoded as it arrives. Three things the typed path cannot do:
+
+- **No body copy.** client-go reads the whole body (`io.ReadAll`), copies it
+  into a `runtime.Unknown`, then decodes. The stream path reads one item at a
+  time into a reused buffer (gogo copies every string out of it).
+- **Prefetch.** The ListMeta sits at the head of the body, so page N+1 is
+  requested as soon as page N's continue token is decoded (`walk` in
+  `list.go`): fetch and decode overlap, and the pages decode in parallel.
+- **Pruning.** `metadata.managedFields` is skipped on the wire, never
+  allocated. No view reads it.
+
+A non-protobuf answer falls back to `encoding/json`; a non-2xx keeps
+client-go's error (`Stream` decodes the `Status`). The fake clientset has no
+REST client, so tests take the typed path (`rawSource.usable`).
+
+Measured on kwok (6400 pods, hyperfine 20 runs, p50 wall / CPU / peak RSS):
+
+| Command            | before                    | after                     |
+| ------------------ | ------------------------- | ------------------------- |
+| `reqlim -A`        | 406 ms / 272 ms / 278 MiB | 250 ms / 272 ms / 172 MiB |
+| `unused-config -A` | 413 ms / 315 ms / 275 MiB | 252 ms / 297 ms / 175 MiB |
+| `nodes`            | 42 ms / 20 ms / 33 MiB    | 39 ms / 17 ms / 33 MiB    |
+
 ## The shared render path
 
 `Table` is on the hot path of all 37 commands, so it is worth keeping tight:
