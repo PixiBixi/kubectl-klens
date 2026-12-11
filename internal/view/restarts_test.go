@@ -179,3 +179,26 @@ func TestRestartsLastColumn(t *testing.T) {
 		}
 	}
 }
+
+func TestRestartsSortLastAcrossYearBoundary(t *testing.T) {
+	december := podRestarts("december", "app", 1, "")
+	december.Status.ContainerStatuses[0].State.Running = &corev1.ContainerStateRunning{
+		StartedAt: metav1.NewTime(time.Date(2026, time.December, 30, 12, 0, 0, 0, time.UTC)),
+	}
+	january := podRestarts("january", "app", 2, "")
+	january.Status.ContainerStatuses[0].State.Running = &corev1.ContainerStateRunning{
+		StartedAt: metav1.NewTime(time.Date(2027, time.January, 2, 12, 0, 0, 0, time.UTC)),
+	}
+	unknown := podRestarts("unrecorded", "app", 1, "")
+
+	var buf bytes.Buffer
+	c := fake.NewClientset(january, unknown, december)
+	if err := Restarts(context.Background(), clients(c), kube.Flags{Sort: "last"}, nil, &buf); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	missing, dec, jan := strings.Index(out, "unrecorded"), strings.Index(out, "december"), strings.Index(out, "january")
+	if missing < 0 || dec < 0 || jan < 0 || !(missing < dec && dec < jan) {
+		t.Fatalf("want unrecorded, December, then January in LAST sort order:\n%s", out)
+	}
+}

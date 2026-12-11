@@ -6,6 +6,7 @@ import (
 	"io"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -53,6 +54,19 @@ func Restarts(ctx context.Context, c kube.Clients, f kube.Flags, args []string, 
 			cmp.Compare(a.pod, b.pod),
 		)
 	})
+	sortLast := strings.EqualFold(f.Sort, "LAST")
+	if sortLast {
+		// Use full timestamps rather than the yearless display text.
+		slices.SortStableFunc(list, func(a, b entry) int {
+			if a.hasLast != b.hasLast {
+				if a.hasLast {
+					return 1
+				}
+				return -1
+			}
+			return a.last.Compare(b.last)
+		})
+	}
 	paint := kube.NewPainter(f)
 	t := kube.NewTable(out, paint, "NS", "POD", "CONTAINER", "KIND", "RESTARTS", "STATE", "EXIT", "LAST")
 	t.SortRank("EXIT", exitRank)
@@ -61,7 +75,9 @@ func Restarts(ctx context.Context, c kube.Clients, f kube.Flags, args []string, 
 		t.Row(e.ns, e.pod, e.container, e.kind, paint.Warn(strconv.Itoa(int(e.restarts))), paint.Status(e.state), exitCell(paint, e.exit, e.hasExit), lastCell(paint, e.last, e.hasLast))
 	}
 	t.FilterBy(f.NameColumns, f.Names)
-	t.SortBy(f.Sort)
+	if !sortLast {
+		t.SortBy(f.Sort)
+	}
 	return t.Flush()
 }
 
@@ -97,8 +113,7 @@ func lastRestart(cs *corev1.ContainerStatus) (time.Time, bool) {
 	}
 }
 
-// lastRestartLayout is fixed-width and month-first so the LAST column sorts
-// lexically (the muted "-" placeholder sorts ahead of any digit).
+// lastRestartLayout is the display format for LAST; sorting uses the full timestamp.
 const lastRestartLayout = "01-02 15:04:05"
 
 // lastCell renders the LAST column in local time, colored by how fresh the
