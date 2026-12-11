@@ -198,7 +198,7 @@ func TestRestartsSortLastAcrossYearBoundary(t *testing.T) {
 	}
 	out := buf.String()
 	missing, dec, jan := strings.Index(out, "unrecorded"), strings.Index(out, "december"), strings.Index(out, "january")
-	if missing < 0 || dec < 0 || jan < 0 || !(missing < dec && dec < jan) {
+	if missing < 0 || dec < 0 || jan < 0 || missing >= dec || dec >= jan {
 		t.Fatalf("want unrecorded, December, then January in LAST sort order:\n%s", out)
 	}
 }
