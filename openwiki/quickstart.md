@@ -55,7 +55,7 @@ The authoritative list is the `commands` slice in
 - `pods-per-node` - pod count per node
 - `max-pods` - pod ceiling (allocatable), current count, free slots per node
 - `node-conditions` - readiness + memory/disk/pid pressure
-- `on-node <node>` - pods scheduled on a given node
+- `on-node <node>` - pods scheduled on a given node; an unknown node is an error
 - `autoscaler` - cluster-autoscaler status (always reads `kube-system`), rendered
   from the structured-YAML status (CA 1.30+) or the older legacy text, falling
   back to the raw value when neither parses. `LAST-CHANGE` is the nodegroup's most
@@ -64,25 +64,32 @@ The authoritative list is the `commands` slice in
 
 **Workload hygiene (namespace-scoped)**
 
-- `reqlim` - requests/limits per container
-- `no-limits` / `no-requests` - containers missing limits / requests
+- `reqlim` - requests/limits per container, plus a `KIND` `pod` row when the pod
+  sets pod-level resources
+- `no-limits` / `no-requests` - containers missing limits / requests; a pod-level
+  value covers its containers
 - `images` - image per container per pod
 - `image-count` - image occurrence counts split registry/image/tag (cluster-wide)
 - `unused-config` - ConfigMaps/Secrets nothing references (pod templates and
   container args included, so a CronJob between runs and a
-  `--configmap=ns/name` flag are not false positives), biggest first, with the
+  `--configmap=ns/name` flag are not false positives; Gateway certificates and
+  nginx Ingress secret annotations count too), biggest first, with the
   owning controller named - an object owned by an `ExternalSecret` or a `Kafka`
   CR is reviewed there, not deleted here
 - `restarts` - restarted containers + crash reason + last exit code (137/143 =
   SIGKILL/SIGTERM) + the local time of the last restart (`LAST`)
-- `qos` - QoS class + pod requests/limits totals + eviction-risk verdict
+- `qos` - QoS class + pod requests/limits totals + eviction-risk verdict. A limit
+  total reads `none` as soon as one long-running container has no limit, since
+  the pod is then not bounded
 - `pvc` - PVCs bound to pod + node, with the claim's storage class (`<default>`
   when the claim leaves `storageClassName` unset) and its provisioned size
   (`CAPACITY` falls back to the requested size while the claim is unbound). Fill
   rate is out of scope: it lives in the kubelet volume stats, not the typed API -
   use [`df-pv`](https://github.com/yashbhutwala/kubectl-df-pv) for that
 - `pvc-unused` - PVCs no pod mounts, with capacity and storage class. `ORPHAN` is
-  the reclaimable one (no pod, no owner that could mount it again),
+  the reclaimable one (no pod, no owner that could mount it again), `IDLE` a claim
+  a workload names while it runs no pod (a CronJob between runs, a Deployment at
+  zero),
   `SCALED-DOWN` a StatefulSet leftover that scaling back up would reuse, and
   `STS-RESERVED` a slot inside the set's replica count whose pod is expected
   back. A claim held by a still-terminating pod counts as in use
@@ -158,7 +165,8 @@ the `KIND` and `FLAGS` values.
 
 **Verdict commands** (compute a health classification, default-sorted worst-last)
 
-- `pdb` - PodDisruptionBudget drain-safety verdict
+- `pdb` - PodDisruptionBudget drain-safety verdict. `NOT-OBSERVED` is a status
+  older than the spec: evictions are refused until the controller catches up
 - `pending` - Pending pods with their target node (bound, or pinned by a DaemonSet) and a synthesized blocking reason
 - `hpa` - HorizontalPodAutoscaler current/target metrics + autoscaling verdict.
   `TARGETS` mirrors `kubectl get hpa` (`cpu: 67%/70%`, one cell per metric
@@ -169,9 +177,11 @@ the `KIND` and `FLAGS` values.
   `<none>` an HPA with no metrics at all. The verdict itself is driven by the
   replica counts and the `ScalingActive` condition: `MAXED` is pinned at the
   ceiling with no headroom left, `AT-MIN` is idle at the floor (muted, not a
-  finding)
-- `spread` - replica placement single-point-of-failure verdict
-- `probes` - readiness/liveness/startup probe reliability verdict
+  finding), `DISABLED` a target scaled to zero, where the HPA stands down
+- `spread` - replica placement single-point-of-failure verdict, over running pods
+  only (finished and terminating ones hold no replica)
+- `probes` - readiness/liveness/startup probe reliability verdict, native sidecars
+  included
 - `qos` - QoS class + eviction-risk verdict (`NO-MEM-FLOOR` is the finding the
   class itself hides: no memory request means eviction alongside `BestEffort`)
 - `svc-backends` - services + ready/not-ready endpoint counts (from the
@@ -186,7 +196,9 @@ the `KIND` and `FLAGS` values.
   EndpointSlice per address family) is not double-counted
 - `rollouts` - Deployments/StatefulSets/DaemonSets and Argo Rollouts that are
   not finished rolling out (`STALLED` will not recover on its own,
-  `NOT-OBSERVED` points at the controller, not the workload)
+  `NOT-OBSERVED` points at the controller, not the workload). A StatefulSet
+  that reached its `partition` is `PAUSED` with state `Partition=N`: it waits for
+  someone to lower it
 - `ingress` - ingress rules flattened to one row per host+path, each checked
   against the cluster: the backend service exists (`NO-SERVICE`) and exposes the
   port the rule names, by number or by name (`NO-PORT`), and the host is covered
@@ -202,8 +214,9 @@ the `KIND` and `FLAGS` values.
 **Interactive**
 
 - `secret` - browse secrets interactively (pick secret, then key); positional
-  args skip the pickers. The only command that draws promptui pickers, and only
-  when stdout is a TTY.
+  args skip the pickers. Under `-A` or a glob the name is looked up across the
+  namespaces, and one found in several is an error that lists them. The only
+  command that draws promptui pickers, and only when stdout is a TTY.
 
 `kubectl klens --help` prints the same catalog (it is generated from the
 registry, so it can't drift). Subcommands accept singular/plural aliases
@@ -301,7 +314,8 @@ and `probes` skip those rows instead of inferring a value.
 
 A command that declares `SortColumns` opts into `--sort <column>`. The
 dispatcher registers the flag, validates the value against that command's
-columns, and the view sorts by it. Verdict commands default to sorting by their
+columns, and the view sorts by it - quantities and ages by value, not as text.
+Verdict commands default to sorting by their
 `VERDICT` column in risk order (riskiest rows land at the bottom, nearest the
 prompt).
 
@@ -313,7 +327,8 @@ kubectl klens pdb --sort verdict
 ### Name filter (positional args)
 
 A command that declares `NameColumns` treats its positional args as names or
-globs: a row stays when one of those columns matches one of them. Flags parse
+globs: a row stays when one of those columns matches one of them (`*` crosses
+`/`, and the last path segment alone can match, for image names). Flags parse
 anywhere on the line, so `rollouts web --watch` watches. A command without
 `NameColumns` or `OwnArgs` (`netpol`) rejects a positional instead of ignoring
 it.

@@ -64,7 +64,7 @@ Three packages under `internal/`, layered cli → view → kube:
   | `CurrentNSDefault` | scope to the current kubeconfig namespace when neither `-n` nor `-A` is given | `TestCurrentNSDefaultFlags`   | nothing                                       |
   | `SortColumns`      | `--sort <column>`, validated against the list, passed as `kube.Flags.Sort`    | `TestSortColumnsMatchHeaders` | call `t.SortBy(f.Sort)` before `Flush`        |
   | `NameColumns`      | positionals are names/globs, passed as `kube.Flags.Names`                     | `TestNameColumnsMatchHeaders` | call `t.FilterBy(f.NameColumns, f.Names)`     |
-  | `OwnArgs`          | positionals reach the view untouched (any other command rejects them)         | -                             | validate its args                             |
+  | `OwnArgs`          | up to N positionals reach the view untouched, extras are rejected             | -                             | validate its args                             |
   | `Watch`            | `-w/--watch` + `--interval`, refused on a non-TTY stdout, loop in `watch.go`  | `TestWatchFlags`              | nothing (re-run into a buffer every interval) |
   | `ByOwner`          | `--by-owner`: rows come from controllers, not pods (`byowner.go`)             | `TestByOwnerFlags`            | read nothing but the pod spec                 |
   | `IgnoresNamespace` | cluster-scoped objects only, `-n` resolution skipped                          | `TestIgnoresNamespaceFlags`   | nothing                                       |
