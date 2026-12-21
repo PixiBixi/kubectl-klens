@@ -54,7 +54,7 @@ Services and Secrets: with no ingress in scope, neither is fetched.
 
 **Narrow a list to where the rows are.** Once `pvc-resize` does have rows, they
 sit in one or two namespaces, so it lists pods per namespace rather than
-cluster-wide, up to `maxNamespaceFanout` (8) before falling back to a single
+cluster-wide, up to `MaxNamespaceFanout` (16) before falling back to a single
 list.
 
 Measured (fake clientset, so the real gain is larger):
@@ -81,10 +81,10 @@ runs, a Deployment at zero) needs the pod templates, five more lists, so they
 are read only in the namespaces where a bound claim has no pod.
 `BenchmarkWirePvcUnused`, 500 claims, 20 ms per list:
 
-| Case                    | requests | sec/op      | wire             |
-| ----------------------- | -------- | ----------- | ---------------- |
-| every claim mounted     | 3 -> 2   | 45 -> 45 ms | -                |
-| one bound claim without | 3 -> 7   | 45 -> 67 ms | 163 -> 179 KiB   |
+| Case                    | requests | sec/op      | wire           |
+| ----------------------- | -------- | ----------- | -------------- |
+| every claim mounted     | 3 -> 2   | 45 -> 45 ms | -              |
+| one bound claim without | 3 -> 7   | 45 -> 67 ms | 163 -> 179 KiB |
 
 That is a cost, one more round trip, paid for not calling a claim in use an
 orphan. Reading the templates up front would charge it to every run.
@@ -145,12 +145,12 @@ the server. `BenchmarkWireUnusedConfig` (1000 secrets: 400 Opaque of 1 KiB, 400
 Helm releases of 60 KiB, 200 tokens of 3 KiB), medians of 6 interleaved runs on
 an Apple M4:
 
-| Metric    | before    | after    | change |
-| --------- | --------- | -------- | ------ |
-| wire      | 24.5 MiB  | 0.41 MiB | -98.3% |
-| B/op      | 81.3 MiB  | 3.84 MiB | -95.3% |
-| allocs/op | 15.3k     | 9.35k    | -39%   |
-| sec/op    | 11.8 ms   | 1.3 ms   | -89%   |
+| Metric    | before   | after    | change |
+| --------- | -------- | -------- | ------ |
+| wire      | 24.5 MiB | 0.41 MiB | -98.3% |
+| B/op      | 81.3 MiB | 3.84 MiB | -95.3% |
+| allocs/op | 15.3k    | 9.35k    | -39%   |
+| sec/op    | 11.8 ms  | 1.3 ms   | -89%   |
 
 The ratio follows the share of Helm releases in the cluster, so read it as the
 shape of the gain, not as a promise. The payload that no longer crosses the wire
@@ -243,13 +243,13 @@ Once lists stream, klens allocates little garbage: nearly every byte is a
 decoded object kept until the table is printed, so each GC cycle mostly
 re-marks live data. Interleaved runs on kwok, `reqlim -A`, 20 rounds:
 
-| GC setting                   | p50 wall | CPU    | peak RSS |
-| ---------------------------- | -------- | ------ | -------- |
-| default (100)                | 251 ms   | 241 ms | 131 MiB  |
-| 200                          | 247 ms   | 221 ms | 129 MiB  |
-| 400 (kept)                   | 244 ms   | 197 ms | 135 MiB  |
-| off                          | 245 ms   | 172 ms | 145 MiB  |
-| off + `GOMEMLIMIT=256MiB`    | 239 ms   | 171 ms | 145 MiB  |
+| GC setting                | p50 wall | CPU    | peak RSS |
+| ------------------------- | -------- | ------ | -------- |
+| default (100)             | 251 ms   | 241 ms | 131 MiB  |
+| 200                       | 247 ms   | 221 ms | 129 MiB  |
+| 400 (kept)                | 244 ms   | 197 ms | 135 MiB  |
+| off                       | 245 ms   | 172 ms | 145 MiB  |
+| off + `GOMEMLIMIT=256MiB` | 239 ms   | 171 ms | 145 MiB  |
 
 Wall clock does not move (the apiserver bounds it); CPU drops 18% for 3% RSS.
 `nodes` loses its one startup cycle: 28 -> 23 ms CPU. `off` plus a memory
@@ -285,19 +285,20 @@ the cost was +43%.
 
 `cfg.QPS = -1` removes client-side throttling, which is right for a one-shot
 CLI (see below) but leaves nothing capping concurrency - and klens has two
-fan-out layers that _multiply_. `unused-config` issues 10 concurrent lists;
+fan-out layers that _multiply_. `unused-config` issues 12 concurrent lists;
 under a glob matching `MaxNamespaceFanout` (16) namespaces each of those fans
-out again, so 160 requests hit the apiserver at the same instant. HTTP/2
+out again, so 192 requests hit the apiserver at the same instant. HTTP/2
 multiplexes them onto one connection, so the client never notices; a shared
 control plane does, and API Priority and Fairness starts queuing.
 
 `MaxInFlight` (`internal/kube/list.go`) is a counting semaphore around each page
-request in `listAll` - the one place every List in the binary passes through. It
+request (`pageBounded`, which every List in the binary passes through) and each
+`GetSecret`. It
 is held for a request, not for a whole paged walk, so a few large collections
 cannot monopolize it.
 
-Measured with `unused-config -n 'be-m*'` on a 7209-pod GKE cluster (10 lists x 7
-namespaces = 70 requests unbounded), medians over four runs:
+Measured with `unused-config -n 'be-m*'` on a 7209-pod GKE cluster (10 lists at
+the time x 7 namespaces = 70 requests unbounded), medians over four runs:
 
 | `MaxInFlight` | wall clock |
 | ------------- | ---------- |
@@ -308,7 +309,7 @@ namespaces = 70 requests unbounded), medians over four runs:
 | unbounded     | 0.82 s     |
 
 32 is the knee: 16 costs 60%, 48 buys nothing over 32. It caps the worst-case
-burst at a fifth of what it was for ~15% on a command that was already fast.
+burst at a sixth of what it would be for ~15% on a command that was already fast.
 `TestListAllBoundsInFlight` guards it, and fails if the requests stop
 overlapping at all - a bound that never binds would make the test vacuous.
 

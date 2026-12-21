@@ -147,7 +147,9 @@ The authoritative list is the `commands` slice in
   `example.com (86), example.net (2)`; in-cluster names (`api.ns.svc`,
   `.cluster.local`) group as `cluster-internal`, and naming a secret prints them
   all. The apiserver does the narrowing to TLS secrets, so the command never
-  reads the passwords and tokens it has no business seeing
+  reads the passwords and tokens it has no business seeing. The one exception is
+  a secret of another type that a `Certificate` names: cert-manager keeps the
+  type of a pre-existing secret, so it is fetched by name
 - `svc-fqdn` - in-cluster FQDN of services
 
 `reqlim`, `no-limits`, `no-requests`, `images`, `restarts` and `privileged`

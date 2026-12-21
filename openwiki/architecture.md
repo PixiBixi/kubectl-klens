@@ -213,8 +213,8 @@ still gets an answer. The measurement that picked 16 is in
 A view that needs one named secret calls `kube.GetSecret`, which counts against
 `MaxInFlight` like any list.
 
-On top of paging, ten views push their filter **down to the apiserver** with a
-field selector instead of listing everything and filtering in the loop:
+On top of paging, eleven views push their filter **down to the apiserver** with
+a field selector instead of listing everything and filtering in the loop:
 
 | View              | Field selector                                                                             |
 | ----------------- | ------------------------------------------------------------------------------------------ |
@@ -223,6 +223,7 @@ field selector instead of listing everything and filtering in the loop:
 | `default-sa`      | `spec.serviceAccountName=default`                                                          |
 | `node-ips <node>` | `metadata.name=<node>` (only when a node is named)                                         |
 | `certs`           | `type=kubernetes.io/tls` on secrets                                                        |
+| `secret <name>`   | `metadata.name=<name>` on secrets (only under `-A` or a glob, otherwise one `Get`)         |
 | `netpol`          | `status.phase!=Failed,status.phase!=Succeeded`, plus `spec.hostNetwork=false` without `-n` |
 | `max-pods`        | `status.phase!=Failed,status.phase!=Succeeded`                                             |
 | `pods-per-node`   | `status.phase!=Failed,status.phase!=Succeeded`                                             |
@@ -362,13 +363,18 @@ two verdict columns, so `flushNetpol` registers a rank on both `INGRESS` and
   pure addition (measured ~14% and ~10% of total on a 6300-pod cluster).
   `kube.Concurrent(ctx, fns...)` is the n-way form. `builtinWorkloads.listers` and
   `optionalCRD` supply the calls shared by `--by-owner`, `rollouts`,
-  `unused-config` and `certs`.
+  `unused-config` and `certs`. `workloadTemplates` adds Jobs, CronJobs and Argo
+  Rollouts, and its `specs()` yields every pod template: use it when a view must
+  know what a pod _could_ reference while none runs (`unused-config`,
+  `pvc-unused`).
 - `tolerateForbidden(list, err)` turns a refused list into an empty one, for a
-  list that only adds detail: `spread` and `terminating` read nodes that way, so
-  a namespaced role loses the zone or the blocker, not the table.
+  list that only adds detail: `spread` reads nodes that way, `terminating` nodes
+  and namespaces, so a namespaced role loses the zone, the blocker or the
+  namespace rows, not the table.
 - `finished(p)` / `activePodsSelector` are the two halves of "skip Failed and
   Succeeded pods"; `isSidecar(init)` spots a native sidecar, which counts as a
-  long-running container in `probes`.
+  long-running container in `probes`. `steadyContainers(spec)` (`qos.go`) yields
+  the app containers plus those sidecars, for a view about the running pod.
 - `nodeTable(ctx, c, f, out, headers, row)` renders one row per node for the
   node inventory views; `renderNodes` is the same for a caller that lists the
   nodes itself (`node-ips`).
@@ -391,8 +397,13 @@ container spec. `TestByOwnerFlags` locks that set. The user-facing semantics
 [quickstart.md](quickstart.md#by-owner---by-owner); the measurements live in
 [performance.md](performance.md#ask-the-controllers-not-the-pods).
 
-Three mechanics to preserve when adding a kind:
+Four mechanics to preserve when adding a kind:
 
+- **Templates are not defaulted.** The apiserver copies a missing request from
+  its limit on a pod, not on a template, so `syntheticPod` does it
+  (`defaultRequests`). Build the pod through it, or `no-requests` and `qos`
+  disagree with the running pods. An Argo Rollout using `workloadRef` takes the
+  template of the Deployment it names, and has no row when that cannot be read.
 - **In-process annotations, never sent anywhere.** The replica count rides on
   `klens.io/replicas` (`replicasAnnotation`, read back by `replicasOf`) because
   a synthetic pod has no `Status` to carry it. Nothing writes these objects to an
