@@ -3,6 +3,7 @@ package kube
 import (
 	"bytes"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -234,5 +235,77 @@ func TestTableFilterBy(t *testing.T) {
 				t.Fatalf("got %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestTableEscapesControlCharacters(t *testing.T) {
+	for _, tc := range []struct{ name, in, want string }{
+		{"escape sequence", "a\x1b[2Jb", `a\x1b[2Jb`},
+		{"forged row", "web\nprod  db  OK", `web\nprod  db  OK`},
+		{"carriage return", "bad\rok", `bad\rok`},
+		{"C1 control", "a\u009bb", `a\u009bb`},
+		{"bidi override", "a\u202eb", `a\u202eb`},
+		{"invalid UTF-8", "a\xffb", `a\xffb`},
+		{"accents kept", "caf\u00e9", "caf\u00e9"},
+		{"replacement char kept", "a\ufffdb", "a\ufffdb"},
+		{"color code while color is off", ansiRed + "x", `\x1b[31mx`},
+	} {
+		if got := (Painter{}).sanitize(tc.in, false); got != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+	paint := Painter{enabled: true}
+	if in := paint.Bad("x"); paint.sanitize(in, false) != in {
+		t.Error("the painter's own colors must survive")
+	}
+	if got := paint.sanitize("\x1b[5mx", false); got != `\x1b[5mx` {
+		t.Errorf("a foreign sequence must not survive with color on, got %q", got)
+	}
+}
+
+func TestMatchesAny(t *testing.T) {
+	for _, tc := range []struct {
+		pattern, s string
+		want       bool
+	}{
+		{"web", "web", true},
+		{"web", "Deployment/web", true},
+		{"Deployment/web", "Deployment/web", true},
+		{"Deployment/*", "Deployment/web", true},
+		{"*nginx*", "library/ingress/nginx-controller", true},
+		{"nginx", "library/nginx", true},
+		{"library", "library/nginx", false},
+		{"we", "web", false},
+	} {
+		if got := MatchesAny([]string{tc.pattern}, tc.s); got != tc.want {
+			t.Errorf("MatchesAny(%q, %q) = %v, want %v", tc.pattern, tc.s, got, tc.want)
+		}
+	}
+}
+
+func TestTableSortsByUnit(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		reg  func(*Table)
+		in   []string
+		want []string
+	}{
+		{"quantity", func(t *Table) { t.SortQuantity("V") }, []string{"1Gi", "2", "250m", "none", "512Mi", "1.5KiB"}, []string{"none", "250m", "2", "1.5KiB", "512Mi", "1Gi"}},
+		{"age", func(t *Table) { t.SortAge("V") }, []string{"2d", "10m", "3h20m", "-", "45s", "1y"}, []string{"-", "45s", "10m", "3h20m", "2d", "1y"}},
+		{"number with placeholder", func(*Table) {}, []string{"10", "none", "9"}, []string{"none", "9", "10"}},
+	} {
+		var out strings.Builder
+		tbl := NewTable(&out, Painter{}, "V")
+		for _, v := range tc.in {
+			tbl.Row(v)
+		}
+		tc.reg(tbl)
+		tbl.SortBy("v")
+		if err := tbl.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Fields(out.String())[1:]; !slices.Equal(got, tc.want) {
+			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
 	}
 }

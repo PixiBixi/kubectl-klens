@@ -225,3 +225,26 @@ func TestResolveScopeHintsAtRegexp(t *testing.T) {
 		t.Errorf("want no hint for a well-formed glob, got %v", err)
 	}
 }
+
+// TestListScopedWideForbidden: past the cap the list goes cluster-wide, which a
+// role granted namespace by namespace is refused. The fan-out still answers.
+func TestListScopedWideForbidden(t *testing.T) {
+	var objs []runtime.Object
+	var names []string
+	for i := range MaxNamespaceFanout + 1 {
+		ns := "be-" + strconv.Itoa(i)
+		names = append(names, ns)
+		objs = append(objs, &corev1.Pod{Name: "p", Namespace: ns})
+	}
+	c := fake.NewClientset(objs...)
+	c.PrependReactor("list", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if a.GetNamespace() == "" {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "", nil)
+		}
+		return false, nil, nil
+	})
+	pods, err := ListPods(t.Context(), c, NamespaceSet(names...), metav1.ListOptions{})
+	if err != nil || len(pods) != len(names) {
+		t.Fatalf("got %d pods, %v; want %d", len(pods), err, len(names))
+	}
+}

@@ -2,8 +2,6 @@ package kube
 
 import (
 	"time"
-
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 // DefaultRequestTimeout bounds each apiserver request. It is a safety net for an
@@ -64,14 +62,4 @@ func (f Flags) Scope() Scope {
 // allocate.
 func (f Flags) ScopeIsAll() bool {
 	return f.AllNamespaces || (f.Namespace == "" && len(f.Namespaces) == 0)
-}
-
-// NamespaceScope returns the single namespace a Get must target, or "" when the
-// scope is not a single namespace (-A, or a glob that matched several). Lists
-// use Scope instead.
-func (f Flags) NamespaceScope() string {
-	if ns, ok := f.Scope().One(); ok {
-		return ns
-	}
-	return metav1.NamespaceAll
 }

@@ -4,6 +4,7 @@ import (
 	"io"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -56,6 +57,59 @@ func (p Painter) Status(s string) string {
 		return p.Bad(s)
 	}
 	return s
+}
+
+// ansiCodes are the only escape sequences a cell may carry.
+var ansiCodes = [...]string{ansiReset, ansiBold, ansiRed, ansiGreen, ansiYellow, ansiGray}
+
+// sanitize escapes every non-printable character of s except the painter's own
+// color codes, so a string from the cluster cannot drive the terminal or forge
+// a row. multiline keeps newlines and tabs.
+func (p Painter) sanitize(s string, multiline bool) string {
+	var b strings.Builder
+	clean := 0 // s[:clean] is already in b
+	for i := 0; i < len(s); {
+		if isPrintASCII(s[i]) { // nearly every byte of nearly every cell
+			i++
+			continue
+		}
+		if n := p.colorCode(s[i:]); n > 0 {
+			i += n
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if invalid := r == utf8.RuneError && size == 1; !invalid &&
+			(strconv.IsPrint(r) || multiline && (r == '\n' || r == '\t')) {
+			i += size
+			continue
+		}
+		b.WriteString(s[clean:i])
+		quoted := strconv.Quote(s[i : i+size])
+		b.WriteString(quoted[1 : len(quoted)-1])
+		i += size
+		clean = i
+	}
+	if clean == 0 {
+		return s
+	}
+	b.WriteString(s[clean:])
+	return b.String()
+}
+
+func isPrintASCII(c byte) bool { return c >= ' ' && c <= '~' }
+
+// colorCode returns the length of the painter's color code s starts with, 0
+// when there is none or color is off.
+func (p Painter) colorCode(s string) int {
+	if !p.enabled || s[0] != ansiEscape {
+		return 0
+	}
+	for _, c := range ansiCodes {
+		if strings.HasPrefix(s, c) {
+			return len(c)
+		}
+	}
+	return 0
 }
 
 var ansiSeq = regexp.MustCompile(`\x1b\[[0-9;]*m`)
