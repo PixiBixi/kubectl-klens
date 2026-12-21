@@ -20,11 +20,11 @@ import (
 // scaled to zero - is visible without cross-reading `get svc` and `get
 // endpointslices`. Rows default to VERDICT (risk) order, riskiest at the bottom.
 func SvcBackends(ctx context.Context, c kube.Clients, f kube.Flags, args []string, out io.Writer) error {
-	svcs, epSlices, err := bothLists(
-		func() ([]corev1.Service, error) {
+	svcs, epSlices, err := bothLists(ctx,
+		func(ctx context.Context) ([]corev1.Service, error) {
 			return kube.ListServices(ctx, c, f.Scope(), metav1.ListOptions{})
 		},
-		func() ([]discoveryv1.EndpointSlice, error) {
+		func(ctx context.Context) ([]discoveryv1.EndpointSlice, error) {
 			return kube.ListEndpointSlices(ctx, c, f.Scope(), metav1.ListOptions{})
 		},
 	)
@@ -96,15 +96,15 @@ func svcVerdict(s *corev1.Service, eps endpointCount) (verdict, sev string) {
 // "ns/name" from the EndpointSlice's owning-service label.
 //
 // Endpoints are deduplicated by pod, not counted per slice entry: a dual-stack
-// service gets one slice per address family, so the same pod appears twice and a
-// naive count would report double the backends.
+// service gets one slice per address family, so the same pod appears twice. A pod
+// ready in any slice is ready: a move between slices leaves a stale entry behind.
 func countEndpoints(epSlices []discoveryv1.EndpointSlice) map[types.NamespacedName]endpointCount {
 	type endpointKey struct {
 		svc types.NamespacedName
 		id  string
 	}
 	counts := map[types.NamespacedName]endpointCount{}
-	seen := map[endpointKey]bool{}
+	ready := map[endpointKey]bool{}
 	for i := range epSlices {
 		es := &epSlices[i]
 		svc := es.Labels[discoveryv1.LabelServiceName]
@@ -115,18 +115,17 @@ func countEndpoints(epSlices []discoveryv1.EndpointSlice) map[types.NamespacedNa
 		for j := range es.Endpoints {
 			ep := &es.Endpoints[j]
 			id := endpointKey{key, endpointID(ep)}
-			if seen[id] {
-				continue
-			}
-			seen[id] = true
-			c := counts[key]
-			if endpointReady(ep) {
-				c.ready++
-			} else {
-				c.notReady++
-			}
-			counts[key] = c
+			ready[id] = ready[id] || endpointReady(ep)
 		}
+	}
+	for id, ok := range ready {
+		c := counts[id.svc]
+		if ok {
+			c.ready++
+		} else {
+			c.notReady++
+		}
+		counts[id.svc] = c
 	}
 	return counts
 }

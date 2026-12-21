@@ -7,7 +7,6 @@ import (
 	"slices"
 	"strconv"
 
-	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/PixiBixi/kubectl-klens/internal/kube"
@@ -23,7 +22,7 @@ func PodsPerNode(ctx context.Context, c kube.Clients, f kube.Flags, args []strin
 	for i := range pods {
 		p := &pods[i]
 		// Selector already filters server side; this keeps stores that ignore it honest.
-		if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
+		if finished(p) {
 			continue
 		}
 		node := p.Spec.NodeName

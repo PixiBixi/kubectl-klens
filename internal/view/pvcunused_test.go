@@ -3,15 +3,20 @@ package view
 import (
 	"bytes"
 	"context"
+	"io"
 	"slices"
 	"strings"
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/PixiBixi/kubectl-klens/internal/kube"
 )
@@ -172,5 +177,76 @@ func TestPvcUnusedColor(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Fatalf("output missing colored %q:\n%q", want, out)
 		}
+	}
+}
+
+// TestPvcUnusedIdle: a claim a workload names while it runs no pod is not an
+// orphan.
+func TestPvcUnusedIdle(t *testing.T) {
+	spec := podMounting("x", "prod", "cron-data").Spec
+	cron := &batchv1.CronJob{Namespace: "prod", Name: "nightly"}
+	cron.Spec.JobTemplate.Spec.Template.Spec = spec
+	zero := specDeploy("prod", "api", 0)
+	zero.Spec.Template.Spec = podMounting("x", "prod", "api-data").Spec
+	c := fake.NewClientset(cron, zero,
+		pvcFor("cron-data", "prod", "ssd", "1Gi", corev1.ClaimBound),
+		pvcFor("api-data", "prod", "ssd", "1Gi", corev1.ClaimBound),
+		pvcFor("left", "prod", "ssd", "1Gi", corev1.ClaimBound),
+	)
+	var buf bytes.Buffer
+	if err := PvcUnused(context.Background(), clients(c), kube.Flags{}, nil, &buf); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{"cron-data": "IDLE", "api-data": "IDLE", "left": "ORPHAN"} {
+		if row := rowFor(t, buf.String(), name); !strings.Contains(row, want) {
+			t.Errorf("%s: want %s, got %q", name, want, row)
+		}
+	}
+}
+
+// TestPvcUnusedRefusedTemplates: without the templates an unmounted claim cannot
+// be told from an orphan, so a refused list fails; with every claim mounted they
+// are not even asked for.
+func TestPvcUnusedRefusedTemplates(t *testing.T) {
+	refuse := func(objs ...runtime.Object) kube.Clients {
+		c := fake.NewClientset(objs...)
+		c.PrependReactor("list", "cronjobs", func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, apiForbidden() })
+		return clients(c)
+	}
+	claim := pvcFor("data", "prod", "ssd", "1Gi", corev1.ClaimBound)
+	if err := PvcUnused(context.Background(), refuse(claim), kube.Flags{}, nil, io.Discard); !apierrors.IsForbidden(err) {
+		t.Errorf("want the Forbidden error, got %v", err)
+	}
+	if err := PvcUnused(context.Background(), refuse(claim, podMounting("p", "prod", "data")), kube.Flags{}, nil, io.Discard); err != nil {
+		t.Errorf("every claim is mounted, want no error, got %v", err)
+	}
+}
+
+func TestMatchStatefulSetClaimOrdinalStart(t *testing.T) {
+	set := stsWithClaim("db", "prod", 2)
+	set.Spec.Ordinals = &appsv1.StatefulSetOrdinals{Start: 5}
+	owners := statefulSetClaims([]appsv1.StatefulSet{*set})
+	prefix := "prod/" + set.Spec.VolumeClaimTemplates[0].Name + "-db-"
+	for ordinal, beyond := range map[string]bool{"0": true, "4": true, "5": false, "6": false, "7": true} {
+		got, ok := matchStatefulSetClaim(prefix+ordinal, owners)
+		if !ok || got.beyondScale != beyond {
+			t.Errorf("ordinal %s: owned=%v beyondScale=%v, want true, %v", ordinal, ok, got.beyondScale, beyond)
+		}
+	}
+}
+
+// TestPvcUnusedEphemeralVolume: the claim of a generic ephemeral volume is named
+// after its pod, not in the volume source.
+func TestPvcUnusedEphemeralVolume(t *testing.T) {
+	p := &corev1.Pod{Namespace: "prod", Name: "web", Spec: corev1.PodSpec{Volumes: []corev1.Volume{
+		{Name: "scratch", Ephemeral: &corev1.EphemeralVolumeSource{}},
+	}}}
+	c := fake.NewClientset(p, pvcFor("web-scratch", "prod", "ssd", "1Gi", corev1.ClaimBound))
+	var buf bytes.Buffer
+	if err := PvcUnused(context.Background(), clients(c), kube.Flags{}, nil, &buf); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(buf.String(), "web-scratch") {
+		t.Fatalf("a mounted ephemeral claim is in use:\n%s", buf.String())
 	}
 }

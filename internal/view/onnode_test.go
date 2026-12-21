@@ -3,11 +3,14 @@ package view
 import (
 	"bytes"
 	"context"
+	"io"
 	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/PixiBixi/kubectl-klens/internal/kube"
 )
@@ -55,5 +58,21 @@ func TestOnNodeColor(t *testing.T) {
 	}
 	if !strings.Contains(buf.String(), "\x1b[32mRunning\x1b[0m") {
 		t.Fatalf("Running phase not green:\n%s", buf.String())
+	}
+}
+
+// TestOnNodeUnknownNode: a typo must not read like an empty node, and a role that
+// cannot read nodes must not fail on the check.
+func TestOnNodeUnknownNode(t *testing.T) {
+	c := fake.NewClientset(&corev1.Node{Name: "empty"})
+	if err := OnNode(context.Background(), clients(c), kube.Flags{}, []string{"empty"}, io.Discard); err != nil {
+		t.Errorf("an empty node is fine, got %v", err)
+	}
+	if err := OnNode(context.Background(), clients(c), kube.Flags{}, []string{"typo"}, io.Discard); err == nil {
+		t.Error("want an error for an unknown node")
+	}
+	c.PrependReactor("get", "nodes", func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, apiForbidden() })
+	if err := OnNode(context.Background(), clients(c), kube.Flags{}, []string{"typo"}, io.Discard); err != nil {
+		t.Errorf("a refused check is not an answer, got %v", err)
 	}
 }

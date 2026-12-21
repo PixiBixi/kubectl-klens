@@ -28,18 +28,6 @@ func TestLabel(t *testing.T) {
 	}
 }
 
-func TestNamespaceScope(t *testing.T) {
-	if got := (Flags{Namespace: "foo"}).NamespaceScope(); got != "foo" {
-		t.Errorf("got %q, want foo", got)
-	}
-	if got := (Flags{Namespace: "foo", AllNamespaces: true}).NamespaceScope(); got != "" {
-		t.Errorf("got %q, want empty (all)", got)
-	}
-	if got := (Flags{}).NamespaceScope(); got != "" {
-		t.Errorf("got %q, want empty (all)", got)
-	}
-}
-
 func TestTable(t *testing.T) {
 	var buf bytes.Buffer
 	tw := NewTable(&buf, NewPainter(Flags{}), "NAME", "VAL")

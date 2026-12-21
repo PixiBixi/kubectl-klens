@@ -8,10 +8,11 @@ import (
 	"strconv"
 	"strings"
 
-	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/PixiBixi/kubectl-klens/internal/kube"
 )
@@ -37,22 +38,26 @@ func UnusedConfig(ctx context.Context, c kube.Clients, f kube.Flags, args []stri
 		cms     []corev1.ConfigMap
 		secrets []corev1.Secret
 		pods    []corev1.Pod
-		w       builtinWorkloads
-		jobs    []batchv1.Job
-		crons   []batchv1.CronJob
+		w       workloadTemplates
 		sas     []corev1.ServiceAccount
 		ings    []networkingv1.Ingress
+		gws     []unstructured.Unstructured
 	)
 	scope := f.Scope()
 	opts := metav1.ListOptions{}
-	err := kube.Concurrent(append(w.listers(ctx, c, scope),
-		func() (err error) { cms, err = kube.ListConfigMaps(ctx, c, scope, opts); return err },
-		func() (err error) { secrets, err = kube.ListSecrets(ctx, c, scope, opts); return err },
-		func() (err error) { pods, err = kube.ListPods(ctx, c, scope, opts); return err },
-		func() (err error) { jobs, err = kube.ListJobs(ctx, c, scope, opts); return err },
-		func() (err error) { crons, err = kube.ListCronJobs(ctx, c, scope, opts); return err },
-		func() (err error) { sas, err = kube.ListServiceAccounts(ctx, c, scope, opts); return err },
-		func() (err error) { ings, err = kube.ListIngresses(ctx, c, scope, opts); return err },
+	err := kube.Concurrent(ctx, append(w.listers(c, scope),
+		func(ctx context.Context) (err error) { cms, err = kube.ListConfigMaps(ctx, c, scope, opts); return err },
+		func(ctx context.Context) (err error) {
+			secrets, err = kube.ListSecrets(ctx, c, scope, metav1.ListOptions{FieldSelector: userSecretSelector})
+			return err
+		},
+		func(ctx context.Context) (err error) { pods, err = kube.ListPods(ctx, c, scope, opts); return err },
+		func(ctx context.Context) (err error) {
+			sas, err = kube.ListServiceAccounts(ctx, c, scope, opts)
+			return err
+		},
+		func(ctx context.Context) (err error) { ings, err = kube.ListIngresses(ctx, c, scope, opts); return err },
+		optionalCRD(c, gatewayGVR, scope, &gws),
 	)...)
 	if err != nil {
 		return err
@@ -62,26 +67,17 @@ func UnusedConfig(ctx context.Context, c kube.Clients, f kube.Flags, args []stri
 	for i := range pods {
 		used.addPodSpec(pods[i].Namespace, &pods[i].Spec)
 	}
-	for i := range w.deploys {
-		used.addPodSpec(w.deploys[i].Namespace, &w.deploys[i].Spec.Template.Spec)
-	}
-	for i := range w.stateful {
-		used.addPodSpec(w.stateful[i].Namespace, &w.stateful[i].Spec.Template.Spec)
-	}
-	for i := range w.daemons {
-		used.addPodSpec(w.daemons[i].Namespace, &w.daemons[i].Spec.Template.Spec)
-	}
-	for i := range jobs {
-		used.addPodSpec(jobs[i].Namespace, &jobs[i].Spec.Template.Spec)
-	}
-	for i := range crons {
-		used.addPodSpec(crons[i].Namespace, &crons[i].Spec.JobTemplate.Spec.Template.Spec)
+	for ns, spec := range w.specs() {
+		used.addPodSpec(ns, spec)
 	}
 	for i := range sas {
 		used.addServiceAccount(&sas[i])
 	}
 	for i := range ings {
 		used.addIngress(&ings[i])
+	}
+	for i := range gws {
+		used.addGateway(&gws[i])
 	}
 	paint := kube.NewPainter(f)
 
@@ -132,9 +128,20 @@ func UnusedConfig(ctx context.Context, c kube.Clients, f kube.Flags, args []stri
 	}
 	t.FilterBy(f.NameColumns, f.Names)
 	hideSystem(t, f)
+	t.SortQuantity("SIZE")
+	t.SortAge("AGE")
 	t.SortBy(f.Sort)
 	return t.Flush()
 }
+
+// userSecretSelector leaves out server side what platformSecret would drop: Helm
+// release records are routinely most of the secret bytes on a cluster.
+const userSecretSelector = "type!=" + helmReleaseType + ",type!=" + string(corev1.SecretTypeServiceAccountToken)
+
+const helmReleaseType = "helm.sh/release.v1"
+
+// gatewayGVR is the Gateway API resource whose listeners name TLS secrets.
+var gatewayGVR = schema.GroupVersionResource{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "gateways"}
 
 // refKind distinguishes the two namespaces of names a reference can land in.
 type refKind string
@@ -182,28 +189,29 @@ func (r refSet) addPodSpec(ns string, spec *corev1.PodSpec) {
 	}
 }
 
-// nameRune reports whether c can appear in a Kubernetes object name, which is
-// what splits an argument into candidate names: `--configmap=ns/name` yields
-// "ns" and "name", so the flag several ingress controllers take counts as a
-// reference to the ConfigMap it points at.
+// nameRune reports whether c can appear in an object name or in "ns/name",
+// which is what splits an argument into candidate references.
 func nameRune(c rune) bool {
-	return c == '-' || c == '.' || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+	return c == '-' || c == '.' || c == '/' || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
 }
 
 func notNameRune(c rune) bool { return !nameRune(c) }
 
-// addArgs indexes the whole tokens of a container's command line. Whole tokens,
-// not substrings: an object named "operator" would otherwise be considered
-// referenced by any argument that merely contains the word, hiding a real
-// leftover. The reverse mistake is the cheaper one here - a name that happens to
-// appear on a command line is left off the list rather than proposed for
-// deletion - which is the right way round for a command that says what to
-// delete.
+// addArgs indexes whole command-line tokens, not substrings: "--operator-image"
+// must not cite "operator". Each "/" segment is a name in the pod's namespace
+// and in the one the previous segment names (`--configmap=ns/name`).
 func (r refSet) addArgs(ns string, c *corev1.Container) {
 	for _, list := range [][]string{c.Command, c.Args} {
 		for _, arg := range list {
 			for token := range strings.FieldsFuncSeq(arg, notNameRune) {
-				r.args[ns+"|"+token] = true
+				prev := ""
+				for name := range strings.SplitSeq(token, "/") {
+					r.args[ns+"|"+name] = true
+					if prev != "" {
+						r.args[prev+"|"+name] = true
+					}
+					prev = name
+				}
 			}
 		}
 	}
@@ -216,10 +224,7 @@ func (r refSet) addVolume(ns string, v *corev1.Volume) {
 	if v.Secret != nil {
 		r.add(refSecret, ns, v.Secret.SecretName)
 	}
-	// A CSI driver takes its credentials from a secret in the pod's namespace.
-	if v.CSI != nil && v.CSI.NodePublishSecretRef != nil {
-		r.add(refSecret, ns, v.CSI.NodePublishSecretRef.Name)
-	}
+	r.add(refSecret, ns, volumeCredentials(v))
 	if v.Projected == nil {
 		return
 	}
@@ -232,6 +237,34 @@ func (r refSet) addVolume(ns string, v *corev1.Volume) {
 			r.add(refSecret, ns, src.Secret.Name)
 		}
 	}
+}
+
+// volumeCredentials names the secret a storage backend authenticates with, ""
+// when the volume needs none.
+func volumeCredentials(v *corev1.Volume) string {
+	var ref *corev1.LocalObjectReference
+	switch {
+	case v.CSI != nil:
+		ref = v.CSI.NodePublishSecretRef
+	case v.AzureFile != nil:
+		return v.AzureFile.SecretName
+	case v.CephFS != nil:
+		ref = v.CephFS.SecretRef
+	case v.RBD != nil:
+		ref = v.RBD.SecretRef
+	case v.ISCSI != nil:
+		ref = v.ISCSI.SecretRef
+	case v.FlexVolume != nil:
+		ref = v.FlexVolume.SecretRef
+	case v.ScaleIO != nil:
+		ref = v.ScaleIO.SecretRef
+	case v.StorageOS != nil:
+		ref = v.StorageOS.SecretRef
+	}
+	if ref == nil {
+		return ""
+	}
+	return ref.Name
 }
 
 func (r refSet) addContainer(ns string, c *corev1.Container) {
@@ -269,11 +302,49 @@ func (r refSet) addServiceAccount(sa *corev1.ServiceAccount) {
 	}
 }
 
-// addIngress collects TLS certificates, which no pod mounts but the ingress
-// controller reads.
+// ingressSecretAnnotations are the ingress-nginx annotations naming a secret, as
+// "name" or "ns/name".
+var ingressSecretAnnotations = []string{
+	"nginx.ingress.kubernetes.io/auth-secret",
+	"nginx.ingress.kubernetes.io/auth-tls-secret",
+	"nginx.ingress.kubernetes.io/proxy-ssl-secret",
+}
+
+// addIngress collects the secrets the ingress controller reads: TLS
+// certificates, and the credentials its annotations name.
 func (r refSet) addIngress(ing *networkingv1.Ingress) {
 	for i := range ing.Spec.TLS {
 		r.add(refSecret, ing.Namespace, ing.Spec.TLS[i].SecretName)
+	}
+	for _, key := range ingressSecretAnnotations {
+		ref := ing.Annotations[key]
+		if ns, name, ok := strings.Cut(ref, "/"); ok {
+			r.add(refSecret, ns, name)
+		} else {
+			r.add(refSecret, ing.Namespace, ref)
+		}
+	}
+}
+
+// addGateway collects the certificates a Gateway's listeners serve. A ref kind
+// other than Secret is indexed too: it can only hide a same-named leftover.
+func (r refSet) addGateway(gw *unstructured.Unstructured) {
+	listeners, _, _ := unstructured.NestedSlice(gw.Object, "spec", "listeners")
+	for _, raw := range listeners {
+		l, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		refs, _, _ := unstructured.NestedSlice(l, "tls", "certificateRefs")
+		for _, raw := range refs {
+			ref, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			name, _ := ref["name"].(string)
+			ns, _ := ref["namespace"].(string)
+			r.add(refSecret, cmp.Or(ns, gw.GetNamespace()), name)
+		}
 	}
 }
 
@@ -324,7 +395,7 @@ func secretTypeCell(t corev1.SecretType) string {
 // configuration anything mounts.
 func platformSecret(s *corev1.Secret) bool {
 	switch s.Type {
-	case corev1.SecretTypeServiceAccountToken, "helm.sh/release.v1":
+	case corev1.SecretTypeServiceAccountToken, helmReleaseType:
 		return true
 	}
 	return sidecarSelected(s.Labels)

@@ -3,6 +3,7 @@ package view
 import (
 	"bytes"
 	"context"
+	"io"
 	"strings"
 	"testing"
 
@@ -118,8 +119,6 @@ func TestQosDerivesClassWithoutStatus(t *testing.T) {
 		{"guaranteed", qosPod("g", "app", "", "1", "1", "1Gi", "1Gi"), "Guaranteed"},
 		{"burstable", qosPod("b", "app", "", "1", "2", "1Gi", "2Gi"), "Burstable"},
 		{"besteffort", qosPod("e", "app", "", "", "", "", ""), "BestEffort"},
-		// Requests default to limits at Pod creation, so limits-only is Guaranteed.
-		{"limitsonly", qosPod("l", "app", "", "", "1", "", "1Gi"), "Guaranteed"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -169,17 +168,49 @@ func TestQosColor(t *testing.T) {
 	}
 }
 
-// TestPodResourcesDefaultsRequestToLimit: a workload template with limits only
-// reserves its limits once pods are created.
-func TestPodResourcesDefaultsRequestToLimit(t *testing.T) {
+// TestPodResourcesPartialLimit: one container without a limit leaves the whole
+// pod unbounded, so the sum of the others is not its limit.
+func TestPodResourcesPartialLimit(t *testing.T) {
 	p := &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{
-		{Name: "app", Resources: resourcesFor("", "1", "", "1Gi")},
+		{Name: "app", Resources: resourcesFor("1", "1", "1Gi", "")},
+		{Name: "proxy", Resources: resourcesFor("1", "1", "1Gi", "128Mi")},
 	}}}
-	req, _ := podResources(p)
-	if got := req.Cpu().String(); got != "1" {
-		t.Fatalf("want request cpu defaulted to 1, got %q", got)
+	req, lim := podResources(p)
+	if got := req.Memory().String(); got != "2Gi" {
+		t.Errorf("memory request = %s, want 2Gi", got)
 	}
-	if got := req.Memory().String(); got != "1Gi" {
-		t.Fatalf("want request memory defaulted to 1Gi, got %q", got)
+	if got := lim.Cpu().String(); got != "2" {
+		t.Errorf("cpu limit = %s, want 2", got)
+	}
+	if q, ok := lim[corev1.ResourceMemory]; ok {
+		t.Errorf("memory limit = %s, want none", q.String())
+	}
+}
+
+// TestPodLevelResources: resources set on the pod cover its containers, decide
+// the class alone and get their own reqlim row.
+func TestPodLevelResources(t *testing.T) {
+	shared := resourcesFor("2", "2", "4Gi", "4Gi")
+	c := clients(fake.NewClientset(&corev1.Pod{Namespace: "app", Name: "web", Spec: corev1.PodSpec{
+		Resources:  &shared,
+		Containers: []corev1.Container{{Name: "main"}},
+	}}))
+	for name, tc := range map[string]struct {
+		run  func(context.Context, kube.Clients, kube.Flags, []string, io.Writer) error
+		want string
+	}{
+		"qos":         {Qos, "app web Guaranteed 2 2 4Gi 4Gi GUARANTEED"},
+		"no-limits":   {NoLimits, ""},
+		"no-requests": {NoRequests, ""},
+		"reqlim":      {Reqlim, "app web main app none none none none app web - pod 2 2 4Gi 4Gi"},
+	} {
+		var buf bytes.Buffer
+		if err := tc.run(context.Background(), c, kube.Flags{}, nil, &buf); err != nil {
+			t.Fatal(err)
+		}
+		_, rows, _ := strings.Cut(buf.String(), "\n")
+		if got := strings.Join(strings.Fields(rows), " "); got != tc.want {
+			t.Errorf("%s: got %q, want %q", name, got, tc.want)
+		}
 	}
 }

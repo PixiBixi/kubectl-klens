@@ -2,10 +2,12 @@ package view
 
 import (
 	"context"
+	"iter"
 	"strconv"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -110,13 +112,13 @@ func workloadPods(ctx context.Context, c kube.Clients, f kube.Flags) ([]corev1.P
 		argo, strimzi, cnpg []unstructured.Unstructured
 	)
 	scope := f.Scope()
-	err := kube.Concurrent(append(w.listers(ctx, c, scope),
-		optionalCRD(ctx, c, rolloutGVR, scope, &argo),
-		func() (err error) {
+	err := kube.Concurrent(ctx, append(w.listers(c, scope),
+		optionalCRD(c, rolloutGVR, scope, &argo),
+		func(ctx context.Context) (err error) {
 			strimzi, err = listStrimziPodSets(ctx, c, scope)
 			return err
 		},
-		optionalCRD(ctx, c, cnpgClusterGVR, scope, &cnpg),
+		optionalCRD(c, cnpgClusterGVR, scope, &cnpg),
 	)...)
 	if err != nil {
 		return nil, err
@@ -139,8 +141,8 @@ func workloadPods(ctx context.Context, c kube.Clients, f kube.Flags) ([]corev1.P
 	}
 	for i := range argo {
 		u := &argo[i]
-		spec, err := argoPodSpec(u)
-		if err != nil {
+		spec, err := argoPodSpec(u, w.deploys)
+		if err != nil || spec == nil {
 			// One malformed Rollout must not take the rest of the table down
 			// with it.
 			continue
@@ -229,11 +231,43 @@ func strimziPodSpec(u *unstructured.Unstructured) (*corev1.PodSpec, int, error) 
 }
 
 func syntheticPod(ns, name string, replicas int, spec *corev1.PodSpec) corev1.Pod {
+	defaultRequests(spec)
 	return corev1.Pod{
 		Namespace:   ns,
 		Name:        name,
 		Annotations: map[string]string{replicasAnnotation: strconv.Itoa(replicas)},
 		Spec:        *spec,
+	}
+}
+
+// defaultRequests applies the defaulting the apiserver runs on a pod but not on a
+// template: a request left out takes the value of its limit. At pod level the
+// containers' own requests win over it.
+func defaultRequests(spec *corev1.PodSpec) {
+	for _, containers := range [][]corev1.Container{spec.InitContainers, spec.Containers} {
+		for i := range containers {
+			fillRequests(&containers[i].Resources, nil)
+		}
+	}
+	if spec.Resources != nil {
+		fillRequests(spec.Resources, steadyRequests(spec))
+	}
+}
+
+// fillRequests copies into r.Requests each limit it lacks a request for, taking
+// the value from prefer when it has one.
+func fillRequests(r *corev1.ResourceRequirements, prefer corev1.ResourceList) {
+	for name, limit := range r.Limits {
+		if _, ok := r.Requests[name]; ok {
+			continue
+		}
+		if r.Requests == nil {
+			r.Requests = corev1.ResourceList{}
+		}
+		if q, ok := prefer[name]; ok {
+			limit = q
+		}
+		r.Requests[name] = limit
 	}
 }
 
@@ -282,17 +316,21 @@ func argoReplicas(u *unstructured.Unstructured) int {
 	return int(n)
 }
 
-// argoPodSpec converts a Rollout's unstructured spec.template.spec into a typed
-// PodSpec, so it flows through podContainers exactly like the built-in kinds. A
-// Rollout referencing a workloadRef instead of an inline template has no
-// template at all, which is not an error: it yields an empty spec and so no
-// container rows.
-func argoPodSpec(u *unstructured.Unstructured) (*corev1.PodSpec, error) {
-	spec, _, err := nestedTyped[corev1.PodSpec](u.Object, "spec", "template", "spec")
-	if err != nil {
-		return nil, err
+// argoPodSpec returns a Rollout's pod spec: its inline template, or the one of
+// the Deployment its workloadRef names. nil when neither can be read here.
+func argoPodSpec(u *unstructured.Unstructured, deploys []appsv1.Deployment) (*corev1.PodSpec, error) {
+	spec, found, err := nestedTyped[corev1.PodSpec](u.Object, "spec", "template", "spec")
+	if err != nil || found {
+		return &spec, err
 	}
-	return &spec, nil
+	kind, _, _ := unstructured.NestedString(u.Object, "spec", "workloadRef", "kind")
+	name, _, _ := unstructured.NestedString(u.Object, "spec", "workloadRef", "name")
+	for i := range deploys {
+		if d := &deploys[i]; kind == "Deployment" && d.Name == name && d.Namespace == u.GetNamespace() {
+			return &d.Spec.Template.Spec, nil
+		}
+	}
+	return nil, nil
 }
 
 // builtinWorkloads holds the three built-in pod controllers, listed together by
@@ -304,16 +342,87 @@ type builtinWorkloads struct {
 }
 
 // listers returns the kube.Concurrent calls that fill w.
-func (w *builtinWorkloads) listers(ctx context.Context, c kube.Clients, scope kube.Scope) []func() error {
+func (w *builtinWorkloads) listers(c kube.Clients, scope kube.Scope) []func(context.Context) error {
 	var opts metav1.ListOptions
-	return []func() error{
-		func() (err error) { w.deploys, err = kube.ListDeployments(ctx, c, scope, opts); return err },
-		func() (err error) { w.stateful, err = kube.ListStatefulSets(ctx, c, scope, opts); return err },
-		func() (err error) { w.daemons, err = kube.ListDaemonSets(ctx, c, scope, opts); return err },
+	return []func(context.Context) error{
+		func(ctx context.Context) (err error) {
+			w.deploys, err = kube.ListDeployments(ctx, c, scope, opts)
+			return err
+		},
+		func(ctx context.Context) (err error) {
+			w.stateful, err = kube.ListStatefulSets(ctx, c, scope, opts)
+			return err
+		},
+		func(ctx context.Context) (err error) {
+			w.daemons, err = kube.ListDaemonSets(ctx, c, scope, opts)
+			return err
+		},
 	}
 }
 
 func (w *builtinWorkloads) len() int { return len(w.deploys) + len(w.stateful) + len(w.daemons) }
+
+// workloadTemplates adds the remaining objects holding a pod template, for a view
+// that must know what a pod could reference even while none is running.
+type workloadTemplates struct {
+	builtinWorkloads
+	jobs  []batchv1.Job
+	crons []batchv1.CronJob
+	argo  []unstructured.Unstructured
+}
+
+func (w *workloadTemplates) listers(c kube.Clients, scope kube.Scope) []func(context.Context) error {
+	var opts metav1.ListOptions
+	return append(w.builtinWorkloads.listers(c, scope),
+		func(ctx context.Context) (err error) { w.jobs, err = kube.ListJobs(ctx, c, scope, opts); return err },
+		func(ctx context.Context) (err error) {
+			w.crons, err = kube.ListCronJobs(ctx, c, scope, opts)
+			return err
+		},
+		optionalCRD(c, rolloutGVR, scope, &w.argo),
+	)
+}
+
+// specs yields every pod template with its namespace. A Rollout's workloadRef
+// needs no resolving: the Deployment it names is yielded on its own.
+func (w *workloadTemplates) specs() iter.Seq2[string, *corev1.PodSpec] {
+	return func(yield func(string, *corev1.PodSpec) bool) {
+		for i := range w.deploys {
+			if !yield(w.deploys[i].Namespace, &w.deploys[i].Spec.Template.Spec) {
+				return
+			}
+		}
+		for i := range w.stateful {
+			if !yield(w.stateful[i].Namespace, &w.stateful[i].Spec.Template.Spec) {
+				return
+			}
+		}
+		for i := range w.daemons {
+			if !yield(w.daemons[i].Namespace, &w.daemons[i].Spec.Template.Spec) {
+				return
+			}
+		}
+		for i := range w.jobs {
+			if !yield(w.jobs[i].Namespace, &w.jobs[i].Spec.Template.Spec) {
+				return
+			}
+		}
+		for i := range w.crons {
+			if !yield(w.crons[i].Namespace, &w.crons[i].Spec.JobTemplate.Spec.Template.Spec) {
+				return
+			}
+		}
+		for i := range w.argo {
+			spec, err := argoPodSpec(&w.argo[i], nil)
+			if err != nil || spec == nil {
+				continue
+			}
+			if !yield(w.argo[i].GetNamespace(), spec) {
+				return
+			}
+		}
+	}
+}
 
 // absentCRD reports the errors that mean "this custom resource is not something
 // we can read here", which for an optional CRD is the normal case rather than a
@@ -325,8 +434,11 @@ func absentCRD(err error) bool {
 
 // optionalCRD is a kube.Concurrent call listing a CRD that may not be
 // installed or readable (see absentCRD); dst stays empty in that case.
-func optionalCRD(ctx context.Context, c kube.Clients, gvr schema.GroupVersionResource, scope kube.Scope, dst *[]unstructured.Unstructured) func() error {
-	return func() error {
+func optionalCRD(c kube.Clients, gvr schema.GroupVersionResource, scope kube.Scope, dst *[]unstructured.Unstructured) func(context.Context) error {
+	return func(ctx context.Context) error {
+		if c.Dynamic == nil {
+			return nil
+		}
 		list, err := kube.ListCustom(ctx, c.Dynamic, gvr, scope, metav1.ListOptions{})
 		if absentCRD(err) {
 			return nil

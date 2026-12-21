@@ -3,10 +3,13 @@ package kube
 import (
 	"cmp"
 	"io"
+	"math"
 	"path"
 	"slices"
 	"strconv"
 	"strings"
+
+	"k8s.io/apimachinery/pkg/api/resource"
 )
 
 // Table buffers columnar rows and renders them aligned on visible width (ANSI
@@ -18,13 +21,14 @@ type Table struct {
 	headers   []string
 	rows      [][]string
 	sortCol   string
-	sortRanks map[string]func(string) int
+	sortKeys  map[string]func(string) float64
 	filterCol []string
 	names     []string
 	hideCol   string
 	hide      func(cell string) bool
 	hideNote  string
 	arena     []string
+	multiline bool
 }
 
 // NewTable starts a table with the given painter and header row.
@@ -32,22 +36,26 @@ func NewTable(out io.Writer, p Painter, headers ...string) *Table {
 	return &Table{out: out, painter: p, headers: headers}
 }
 
-// rowArena is how many cells each backing block holds. Row copies into a slice
-// of a shared block rather than allocating per row, which on a 20k-row table
-// trades 20k allocations for a few dozen. A row is never appended to after Row
-// returns (Flush and sortRows only read cells and reorder the outer slice), so
-// the blocks can be shared; the three-index slice pins each row's capacity so a
-// future append would copy instead of scribbling on the next row.
+// rowArena is how many cells each backing block holds: rows are slices of a
+// shared block, not one allocation each. The three-index slice in Row keeps an
+// append on one row from scribbling on the next.
 const rowArena = 4096
 
+// Multiline lets newlines and tabs through in cells, for a table whose values
+// are meant to be read whole (decoded secrets).
+func (t *Table) Multiline() { t.multiline = true }
+
 // Row appends one data row, copying cols so the caller keeps ownership of it.
+// Control characters are escaped: cells carry strings any tenant can set.
 func (t *Table) Row(cols ...string) {
 	if len(t.arena) < len(cols) {
 		t.arena = make([]string, max(rowArena, len(cols)))
 	}
 	row := t.arena[:len(cols):len(cols)]
 	t.arena = t.arena[len(cols):]
-	copy(row, cols)
+	for i, c := range cols {
+		row[i] = t.painter.sanitize(c, t.multiline)
+	}
 	t.rows = append(t.rows, row)
 }
 
@@ -59,8 +67,8 @@ func (t *Table) SortBy(column string) {
 }
 
 // FilterBy keeps only the rows where one of the named columns (matched like
-// SortBy) equals one of names, each a name or a path.Match glob. Applied at
-// Flush; no names, or no such column, keeps every row.
+// SortBy) matches one of names (see MatchesAny). Applied at Flush; no names, or
+// no such column, keeps every row.
 func (t *Table) FilterBy(columns, names []string) {
 	t.filterCol, t.names = columns, names
 }
@@ -77,10 +85,64 @@ func (t *Table) HideRows(column string, hide func(cell string) bool, note string
 // returned key ascending. Used for severity columns (e.g. a VERDICT column)
 // where alphabetical order is meaningless and the rows should read worst-first.
 func (t *Table) SortRank(column string, key func(cell string) int) {
-	if t.sortRanks == nil {
-		t.sortRanks = map[string]func(string) int{}
+	t.sortKey(column, func(cell string) float64 { return float64(key(cell)) })
+}
+
+// SortQuantity orders columns holding Kubernetes quantities (250m, 1Gi) or byte
+// sizes (12B, 1.5KiB) by value. A placeholder cell sorts first.
+func (t *Table) SortQuantity(columns ...string) {
+	for _, c := range columns {
+		t.sortKey(c, quantityKey)
 	}
-	t.sortRanks[strings.ToLower(column)] = key
+}
+
+// SortAge orders columns holding kubectl-style ages (10m, 3h20m, 2d) by
+// duration. A placeholder cell sorts first.
+func (t *Table) SortAge(columns ...string) {
+	for _, c := range columns {
+		t.sortKey(c, ageKey)
+	}
+}
+
+func (t *Table) sortKey(column string, key func(string) float64) {
+	if t.sortKeys == nil {
+		t.sortKeys = map[string]func(string) float64{}
+	}
+	t.sortKeys[strings.ToLower(column)] = key
+}
+
+// noValue is the sort key of a cell that holds no value: before every real one.
+var noValue = math.Inf(-1)
+
+func quantityKey(cell string) float64 {
+	q, err := resource.ParseQuantity(strings.TrimSuffix(cell, "B"))
+	if err != nil {
+		return noValue
+	}
+	return q.AsApproximateFloat64()
+}
+
+// ageUnits are the units of duration.HumanDuration, in seconds.
+var ageUnits = map[byte]float64{'s': 1, 'm': 60, 'h': 3600, 'd': 86400, 'y': 365 * 86400}
+
+func ageKey(cell string) float64 {
+	total, start := 0.0, 0
+	for i := range len(cell) {
+		if cell[i] >= '0' && cell[i] <= '9' {
+			continue
+		}
+		n, err := strconv.Atoi(cell[start:i])
+		unit, ok := ageUnits[cell[i]]
+		if err != nil || !ok {
+			return noValue
+		}
+		total += float64(n) * unit
+		start = i + 1
+	}
+	if start == 0 || start != len(cell) {
+		return noValue
+	}
+	return total
 }
 
 const tableGap = 2
@@ -159,23 +221,29 @@ func (t *Table) hideRows() int {
 	return n - len(t.rows)
 }
 
-// MatchesAny reports whether s equals one of patterns, each a name or a
-// path.Match glob. A malformed pattern matches nothing: the dispatcher
-// rejects those before a command runs.
+// MatchesAny reports whether one of patterns, each a name or a glob, matches s
+// or its last "/" segment ("web" finds "Deployment/web"). Unlike path.Match, a
+// "*" crosses "/". A malformed pattern matches nothing.
 func MatchesAny(patterns []string, s string) bool {
+	base := s[strings.LastIndexByte(s, '/')+1:]
+	s = flattenPath(s)
 	for _, p := range patterns {
+		p = flattenPath(p)
 		if ok, _ := path.Match(p, s); ok {
+			return true
+		}
+		if ok, _ := path.Match(p, base); ok {
 			return true
 		}
 	}
 	return false
 }
 
-// maxPadding bounds the whitespace one line can need: a cell contributes at most
-// its column width plus the gap, when the cell renders empty. Overshooting is
-// the point - Flush uses it to size the Builder in one Grow instead of letting
-// it double its way up, which on a 20k-row table was the single largest
-// allocator in the process.
+// flattenPath hides "/" from path.Match, which treats it as a separator.
+func flattenPath(s string) string { return strings.ReplaceAll(s, "/", "\x00") }
+
+// maxPadding bounds the whitespace one line can need, so Flush sizes its Builder
+// in one Grow. Overshooting is the point: doubling was the largest allocator.
 func maxPadding(widths []int) int {
 	total := 0
 	for _, w := range widths[:max(0, len(widths)-1)] {
@@ -201,22 +269,18 @@ func (t *Table) writeLine(b *strings.Builder, widths []int, cells []string, head
 	b.WriteByte('\n')
 }
 
-// sortRows orders rows ascending by column idx: a registered SortRank key if the
-// column has one, else by numeric value when every cell parses as a number, else
-// lexically.
-//
-// Keys are extracted once per row instead of inside the comparator. A comparator
-// runs O(n log n) times and each call used to strip ANSI from two cells, so a
-// 20k-row table paid ~570k string allocations to sort; this pays n.
+// sortRows orders rows ascending by column idx: a registered key if the column
+// has one, else by numeric value when every cell is a number or a placeholder,
+// else lexically. Keys are extracted once per row, not in the comparator.
 func (t *Table) sortRows(idx int) {
 	keys := make([]sortKey, len(t.rows))
 	for i, r := range t.rows {
 		keys[i] = sortKey{row: r, text: stripANSI(cell(r, idx))}
 	}
 	byKey := func(a, b sortKey) int { return cmp.Compare(a.text, b.text) }
-	if rank := t.sortRanks[strings.ToLower(t.sortCol)]; rank != nil {
+	if key := t.sortKeys[strings.ToLower(t.sortCol)]; key != nil {
 		for i := range keys {
-			keys[i].num = float64(rank(keys[i].text))
+			keys[i].num = key(keys[i].text)
 		}
 		byKey = byNum
 	} else if parseNumeric(keys) {
@@ -237,20 +301,24 @@ type sortKey struct {
 
 func byNum(a, b sortKey) int { return cmp.Compare(a.num, b.num) }
 
-// parseNumeric fills in each key's num and reports whether every cell parsed, so
-// counts order by value rather than as text. An empty table is not numeric.
+// parseNumeric fills in each key's num and reports whether the column is
+// numeric: every cell a number or a placeholder, and at least one number.
 func parseNumeric(keys []sortKey) bool {
-	if len(keys) == 0 {
-		return false
-	}
+	numeric := false
 	for i := range keys {
+		switch keys[i].text {
+		case "-", "none", "<none>":
+			keys[i].num = noValue
+			continue
+		}
 		f, err := strconv.ParseFloat(keys[i].text, 64)
 		if err != nil {
 			return false
 		}
 		keys[i].num = f
+		numeric = true
 	}
-	return true
+	return numeric
 }
 
 func (t *Table) columnIndex(column string) int {

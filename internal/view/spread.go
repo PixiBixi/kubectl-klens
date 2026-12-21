@@ -21,9 +21,14 @@ import (
 // view with the placement side of availability. Rows default to VERDICT (risk)
 // order, riskiest at the bottom.
 func Spread(ctx context.Context, c kube.Clients, f kube.Flags, args []string, out io.Writer) error {
-	pods, nodes, err := bothLists(
-		func() ([]corev1.Pod, error) { return kube.ListPods(ctx, c, f.Scope(), metav1.ListOptions{}) },
-		func() ([]corev1.Node, error) { return kube.ListNodes(ctx, c, metav1.ListOptions{}) },
+	pods, nodes, err := bothLists(ctx,
+		func(ctx context.Context) ([]corev1.Pod, error) {
+			return kube.ListPods(ctx, c, f.Scope(), metav1.ListOptions{FieldSelector: activePodsSelector})
+		},
+		// Without node access the zones are unknown, which has its own verdict.
+		func(ctx context.Context) ([]corev1.Node, error) {
+			return tolerateForbidden(kube.ListNodes(ctx, c, metav1.ListOptions{}))
+		},
 	)
 	if err != nil {
 		return err
@@ -43,7 +48,9 @@ func Spread(ctx context.Context, c kube.Clients, f kube.Flags, args []string, ou
 	groups := map[types.NamespacedName]*agg{}
 	for i := range pods {
 		p := &pods[i]
-		if p.Spec.NodeName == "" {
+		// A finished or departing pod is not a replica: counting it would hide a
+		// single point of failure.
+		if p.Spec.NodeName == "" || p.DeletionTimestamp != nil || finished(p) {
 			continue
 		}
 		wl, ok := workloadKey(p)
@@ -114,6 +121,9 @@ func spreadVerdict(replicas, nodes, zones int) (verdict, sev string) {
 	}
 }
 
+// rolloutHashLabel is set on every pod an Argo Rollout's ReplicaSet creates.
+const rolloutHashLabel = "rollouts-pod-template-hash"
+
 // workloadKey maps a pod to its owning workload label, reporting false for pods
 // that aren't HA replicas (DaemonSet, Job, uncontrolled). ReplicaSet owners are
 // collapsed to their Deployment by trimming the pod-template-hash suffix.
@@ -124,6 +134,9 @@ func workloadKey(p *corev1.Pod) (string, bool) {
 	}
 	switch ref.Kind {
 	case "ReplicaSet":
+		if _, ok := p.Labels[rolloutHashLabel]; ok {
+			return "Rollout/" + trimHash(ref.Name), true
+		}
 		return "Deployment/" + trimHash(ref.Name), true
 	case "StatefulSet", "ReplicationController":
 		return ref.Kind + "/" + ref.Name, true

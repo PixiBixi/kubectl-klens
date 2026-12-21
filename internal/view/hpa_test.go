@@ -212,3 +212,14 @@ func TestHpaTargetsColumn(t *testing.T) {
 		}
 	}
 }
+
+// TestHpaDisabledAtZero: a target at 0 replicas makes the controller stand down,
+// which is not a metrics failure.
+func TestHpaDisabledAtZero(t *testing.T) {
+	st := autoscalingv2.HorizontalPodAutoscalerStatus{Conditions: []autoscalingv2.HorizontalPodAutoscalerCondition{
+		{Type: autoscalingv2.ScalingActive, Status: corev1.ConditionFalse, Reason: "ScalingDisabled"},
+	}}
+	if v, sev := hpaVerdict(autoscalingv2.HorizontalPodAutoscalerSpec{MaxReplicas: 3}, st); v != "DISABLED" || sev != "muted" {
+		t.Fatalf("got (%q, %q), want (DISABLED, muted)", v, sev)
+	}
+}

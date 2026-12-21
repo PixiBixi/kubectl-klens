@@ -3,12 +3,15 @@ package view
 import (
 	"bytes"
 	"context"
+	"slices"
 	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/PixiBixi/kubectl-klens/internal/kube"
 )
@@ -99,5 +102,40 @@ func TestSpreadColor(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Fatalf("missing colored token %q:\n%s", want, out)
 		}
+	}
+}
+
+// TestSpreadCountsLiveReplicas: a finished or departing pod elsewhere must not
+// hide that the live replicas share a node, and an Argo workload keeps its kind.
+func TestSpreadCountsLiveReplicas(t *testing.T) {
+	owner := metav1.OwnerReference{Kind: "ReplicaSet", Name: "web-abc", Controller: new(true)}
+	evicted, leaving := ownedPod("evicted", "n2", owner), ownedPod("leaving", "n2", owner)
+	evicted.Status.Phase = corev1.PodFailed
+	leaving.DeletionTimestamp, leaving.Finalizers = new(metav1.Now()), []string{"x/y"}
+	objs := []runtime.Object{zonedNode("n1", "a"), zonedNode("n2", "b"), evicted, leaving}
+	for _, name := range []string{"w1", "w2"} {
+		p := ownedPod(name, "n1", owner)
+		p.Labels = map[string]string{rolloutHashLabel: "abc"}
+		objs = append(objs, p)
+	}
+	var buf bytes.Buffer
+	if err := Spread(context.Background(), clients(fake.NewClientset(objs...)), kube.Flags{}, []string{"web"}, &buf); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Fields(rowFor(t, buf.String(), "Rollout/web")); !slices.Equal(got[2:], []string{"2", "1", "1", "SPOF-NODE"}) {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestSpreadWithoutNodeAccess(t *testing.T) {
+	owner := metav1.OwnerReference{Kind: "StatefulSet", Name: "db", Controller: new(true)}
+	c := fake.NewClientset(ownedPod("db-0", "n1", owner), ownedPod("db-1", "n2", owner))
+	c.PrependReactor("list", "nodes", func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, apiForbidden() })
+	var buf bytes.Buffer
+	if err := Spread(context.Background(), clients(c), kube.Flags{}, nil, &buf); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "MULTI-NODE") {
+		t.Fatalf("want zones unknown, not a failure:\n%s", buf.String())
 	}
 }

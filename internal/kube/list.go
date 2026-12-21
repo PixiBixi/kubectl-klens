@@ -1,7 +1,6 @@
 package kube
 
 import (
-	"cmp"
 	"context"
 	"slices"
 	"sync"
@@ -14,6 +13,7 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -36,46 +36,18 @@ func pageBounded[T any](page pager[T], opts metav1.ListOptions, onMeta func(meta
 	return page(opts, onMeta)
 }
 
-// ChunkSize is how many objects each List request asks for. Its job is to stop
-// the apiserver building an entire unbounded collection in one response, which
-// on a cluster with tens of thousands of pods spikes memory on both ends.
-//
-// It is 2000, not the 500 kubectl uses, because paging is *sequential*: the next
-// request needs the previous response's continue token, so the page count is
-// round trips in series. Measured on a 7209-pod GKE cluster, `reqlim -A`:
-//
-//	500  -> 15 pages, ~4.8s     2000 -> 4 pages, ~2.6s
-//
-// kubectl's 500 buys a memory ceiling klens does not get anyway: it accumulates
-// the whole collection before rendering, so the page size barely moves peak RSS
-// (373-410 MiB at 500 against 351-397 MiB at 2000, same runs). What 500 does buy
-// here is 11 extra round trips.
-//
-// Guarded by TestChunkSizeBounded - the value must stay bounded, the bound is
-// what protects the apiserver.
+// ChunkSize is how many objects each List request asks for. Bounded to protect
+// the apiserver, but not kubectl's 500: pages are sequential, so each one is a
+// round trip. Figures in openwiki/performance.md, "Page size".
 const ChunkSize = 2000
 
-// MaxInFlight bounds how many List requests one klens invocation has open at
-// once. Nothing else does: cfg.QPS is -1 on purpose (see client.go), and the two
-// fan-out layers multiply - a view issuing 10 concurrent lists (unused-config)
-// under a glob matching MaxNamespaceFanout namespaces puts 160 requests on the
-// wire at the same instant. HTTP/2 multiplexes them onto one connection so the
-// client survives it, but a shared apiserver answering that burst is exactly
-// what API Priority and Fairness starts queuing.
-//
-// 32 is the knee. Measured on a 7209-pod GKE cluster with
-// `unused-config -n 'be-m*'` (10 lists x 7 namespaces = 70 requests unbounded),
-// medians over four runs:
-//
-//	16 -> 1.53s    32 -> 0.98s    48 -> 0.97s    64 -> 1.01s    unbounded -> 0.82s
-//
-// So 16 costs 60% and 48 buys nothing over 32. 32 keeps nearly all the speed
-// while capping the worst-case burst at a fifth of what it was.
+// MaxInFlight bounds how many List requests one invocation has open at once.
+// Nothing else does: cfg.QPS is -1 and the fan-out layers multiply. 32 is the
+// measured knee (openwiki/performance.md, "Bounding the burst").
 const MaxInFlight = 32
 
-// inFlight is that bound, as a counting semaphore. It is package-level because
-// the limit is per process, not per call: every List in the binary goes through
-// listAll, which is the one place that can see them all.
+// inFlight is that bound as a semaphore, package-level because the limit is per
+// process: every List in the binary goes through it.
 var inFlight = make(chan struct{}, MaxInFlight)
 
 // listAll drains a paginated collection, following the server's continue token
@@ -165,83 +137,75 @@ func walk[T any](opts metav1.ListOptions, page pager[T]) ([]T, error) {
 }
 
 // MaxNamespaceFanout caps how many per-namespace Lists listScoped issues before
-// falling back to a single cluster-wide one it filters locally. It bounds both
-// the concurrent requests and the pathological case: `-n '*'` on a 400-namespace
-// cluster would otherwise be 400 requests to rebuild a list the apiserver serves
-// in one.
-//
-// 16 is where the two stop being comparable. Measured on the 6500-pod / 40-
-// namespace bench shape (see internal/view/bench_test.go), against the 11.4ms
-// and 42.9MiB of the cluster-wide list: 16 namespaces fan out in 6.4ms / 20.4MiB,
-// 32 in 12.9ms / 40.8MiB, all 40 in 16.5ms / 51.0MiB. So the fan-out wins while
-// it covers well under half the cluster and loses once it covers most of it -
-// and a matched set of 16 is under half of any cluster big enough for this to
-// matter.
-//
-// Those numbers understate the fan-out twice over, which is why the cap is not
-// lower: the fake clientset transfers nothing, while a real targeted List also
-// skips the bytes and the protobuf decode of every namespace it did not match;
-// and paging makes the cluster-wide list *sequential* (13 requests for 6500
-// pods, per openwiki/performance.md) where the fan-out's are concurrent.
+// it prefers one cluster-wide List filtered locally. Past 16 the fan-out covers
+// too much of the cluster to win (openwiki/performance.md, "Narrow with -n").
 const MaxNamespaceFanout = 16
 
 // listScoped runs page once per namespace in the scope and concatenates the
-// results, so a glob-expanded -n fetches only the namespaces it matched.
-//
-// The two degenerate scopes take the original single-List path with no extra
-// work: a cluster-wide scope pages with ns "" exactly as before, and a single
-// namespace pages with that name. Only a multi-namespace scope fans out.
+// results, so a glob-expanded -n fetches only the namespaces it matched. A scope
+// past MaxNamespaceFanout goes cluster-wide, unless RBAC only grants namespaces.
 func listScoped[T any, PT interface {
 	*T
 	metav1.Object
-}](s Scope, opts metav1.ListOptions, page nsPager[T]) ([]T, error) {
+}](ctx context.Context, s Scope, opts metav1.ListOptions, page nsPager[T]) ([]T, error) {
 	names := s.Names()
 	if len(names) <= 1 {
 		ns := ""
 		if len(names) == 1 {
 			ns = names[0]
 		}
-		return walk(opts, inNamespace(page, ns))
+		return walk(opts, inNamespace(ctx, page, ns))
 	}
 	if len(names) > MaxNamespaceFanout {
-		return listWideFiltered[T, PT](s, opts, page)
+		all, err := listWideFiltered[T, PT](ctx, s, opts, page)
+		if !apierrors.IsForbidden(err) {
+			return all, err
+		}
 	}
 	per := make([][]T, len(names))
-	fns := make([]func() error, len(names))
+	fns := make([]func(context.Context) error, len(names))
 	for i, ns := range names {
-		fns[i] = func() (err error) {
-			per[i], err = walk(opts, inNamespace(page, ns))
+		fns[i] = func(ctx context.Context) (err error) {
+			per[i], err = walk(opts, inNamespace(ctx, page, ns))
 			return err
 		}
 	}
-	if err := Concurrent(fns...); err != nil {
+	if err := Concurrent(ctx, fns...); err != nil {
 		return nil, err
 	}
 	return slices.Concat(per...), nil
 }
 
 // nsPager is a pager taking the namespace to list in.
-type nsPager[T any] func(ns string, o metav1.ListOptions, onMeta func(metav1.ListMeta)) ([]T, metav1.ListMeta, error)
+type nsPager[T any] func(ctx context.Context, ns string, o metav1.ListOptions, onMeta func(metav1.ListMeta)) ([]T, metav1.ListMeta, error)
 
 // inNamespace binds a namespaced page func to one namespace.
-func inNamespace[T any](page nsPager[T], ns string) pager[T] {
+func inNamespace[T any](ctx context.Context, page nsPager[T], ns string) pager[T] {
 	return func(o metav1.ListOptions, onMeta func(metav1.ListMeta)) ([]T, metav1.ListMeta, error) {
-		return page(ns, o, onMeta)
+		return page(ctx, ns, o, onMeta)
 	}
 }
 
-// Concurrent runs independent calls in parallel and returns the first non-nil
-// error in argument order. Each fn writes its own result into a variable the
-// caller captured.
-func Concurrent(fns ...func() error) error {
-	errs := make([]error, len(fns))
-	var wg sync.WaitGroup
-	wg.Add(len(fns))
-	for i, fn := range fns {
-		go func() { defer wg.Done(); errs[i] = fn() }()
+// Concurrent runs independent calls in parallel and returns the first error,
+// cancelling the calls still running: a Forbidden must not wait for the pod list
+// next to it. Each fn writes its own result into a variable the caller captured.
+func Concurrent(ctx context.Context, fns ...func(context.Context) error) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var (
+		wg    sync.WaitGroup
+		once  sync.Once
+		first error
+	)
+	for _, fn := range fns {
+		wg.Go(func() {
+			if err := fn(ctx); err != nil {
+				once.Do(func() { first = err; cancel() })
+			}
+		})
 	}
 	wg.Wait()
-	return cmp.Or(errs...)
+	return first
 }
 
 // listWideFiltered serves a scope too wide to fan out: one cluster-wide List,
@@ -251,8 +215,8 @@ func Concurrent(fns ...func() error) error {
 func listWideFiltered[T any, PT interface {
 	*T
 	metav1.Object
-}](s Scope, opts metav1.ListOptions, page nsPager[T]) ([]T, error) {
-	all, err := walk(opts, inNamespace(page, ""))
+}](ctx context.Context, s Scope, opts metav1.ListOptions, page nsPager[T]) ([]T, error) {
+	all, err := walk(opts, inNamespace(ctx, page, ""))
 	if err != nil {
 		return nil, err
 	}
@@ -306,7 +270,7 @@ func scoped[T any, PT interface {
 	*T
 	metav1.Object
 }, L pageMeta, I lister[L]](ctx context.Context, s Scope, opts metav1.ListOptions, at func(string) I, items func(L) []T) ([]T, error) {
-	return listScoped[T, PT](s, opts, func(ns string, o metav1.ListOptions, _ func(metav1.ListMeta)) ([]T, metav1.ListMeta, error) {
+	return listScoped[T, PT](ctx, s, opts, func(ctx context.Context, ns string, o metav1.ListOptions, _ func(metav1.ListMeta)) ([]T, metav1.ListMeta, error) {
 		return fetch(ctx, at(ns), items, o)
 	})
 }
@@ -317,7 +281,7 @@ func typedScoped[T any, PT protoItem[T], L pageMeta, I lister[L]](ctx context.Co
 	if !raw.usable() {
 		return scoped[T, PT](ctx, s, opts, at, items)
 	}
-	return listScoped[T, PT](s, opts, func(ns string, o metav1.ListOptions, onMeta func(metav1.ListMeta)) ([]T, metav1.ListMeta, error) {
+	return listScoped[T, PT](ctx, s, opts, func(ctx context.Context, ns string, o metav1.ListOptions, onMeta func(metav1.ListMeta)) ([]T, metav1.ListMeta, error) {
 		return rawPage[T, PT](ctx, raw, ns, o, onMeta)
 	})
 }
@@ -355,6 +319,13 @@ func ListNodes(ctx context.Context, c kubernetes.Interface, opts metav1.ListOpti
 // ListSecrets returns every secret in scope matching opts.
 func ListSecrets(ctx context.Context, c kubernetes.Interface, s Scope, opts metav1.ListOptions) ([]corev1.Secret, error) {
 	return typedScoped(ctx, s, opts, rawSource{c.CoreV1().RESTClient(), "secrets"}, c.CoreV1().Secrets, func(l *corev1.SecretList) []corev1.Secret { return l.Items })
+}
+
+// GetSecret returns one secret, within the MaxInFlight bound.
+func GetSecret(ctx context.Context, c kubernetes.Interface, ns, name string) (*corev1.Secret, error) {
+	inFlight <- struct{}{}
+	defer func() { <-inFlight }()
+	return c.CoreV1().Secrets(ns).Get(ctx, name, metav1.GetOptions{})
 }
 
 // ListSecretMeta returns the metadata of every secret in scope, without data:

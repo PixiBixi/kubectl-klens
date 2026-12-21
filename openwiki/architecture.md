@@ -33,7 +33,8 @@ subcommand. `App.Run` (`cli.go`):
    package to say "not defined".
 4. Routes the positionals: into `Flags.Names` (with `Flags.NameColumns`) for a
    command that declares `NameColumns`, to the command untouched for one that
-   sets `OwnArgs`, and otherwise refuses them. Validates `--sort` against the
+   sets `OwnArgs` (refusing more than that many), and otherwise refuses them.
+   Validates `--sort` against the
    command's columns, `--color` against
    `auto|always|never`, and `--interval` against `kube.MinWatchInterval`;
    resolves `Flags.Color` once via `kube.ResolveColor`. `--watch` on a non-TTY
@@ -62,7 +63,7 @@ type Command struct {
     IgnoresNamespace bool     // cluster-scoped only; skips -n resolution
     ByOwner          bool     // enables --by-owner
     NameColumns      []string // lowercased headers positional names match
-    OwnArgs          bool     // command reads its positional args itself
+    OwnArgs          int      // how many positional args the command reads itself
 }
 ```
 
@@ -170,9 +171,7 @@ printing an empty table for a typo, which reads as "nothing to report":
 `Flags.Scope()` turns the result into a `kube.Scope`, the value every namespaced
 `List` helper takes. It falls back to `Flags.Namespace` when `Namespaces` is
 empty, which is what lets a hand-built `kube.Flags{Namespace: "x"}` - every view
-test - work without a dispatcher round trip. `Flags.NamespaceScope()` survives
-only for the two `Get` call sites in `secret.go`, which need a single namespace
-or nothing.
+test - work without a dispatcher round trip.
 
 `Flags.ScopeIsAll()` is the allocation-free form of that check, used by
 `hideSystem`.
@@ -206,10 +205,15 @@ Every namespaced helper takes a `kube.Scope` rather than a namespace string, and
 `listScoped` dispatches on it: an all-namespaces or single-namespace scope takes
 the original single-List path unchanged, while a glob-expanded scope fans out one
 concurrent `List` per namespace and concatenates. Past `MaxNamespaceFanout` (16)
-it falls back to a single cluster-wide List filtered locally - the constant's
-doc comment carries the measurement that picked 16.
+it falls back to a single cluster-wide List filtered locally, or keeps the
+fan-out when that List is Forbidden: a user with rights namespace by namespace
+still gets an answer. The measurement that picked 16 is in
+[performance](performance.md#the-pattern-that-pays-lazy-and-narrowed-lists).
 
-On top of paging, seven views push their filter **down to the apiserver** with a
+A view that needs one named secret calls `kube.GetSecret`, which counts against
+`MaxInFlight` like any list.
+
+On top of paging, ten views push their filter **down to the apiserver** with a
 field selector instead of listing everything and filtering in the loop:
 
 | View              | Field selector                                                                             |
@@ -221,6 +225,9 @@ field selector instead of listing everything and filtering in the loop:
 | `certs`           | `type=kubernetes.io/tls` on secrets                                                        |
 | `netpol`          | `status.phase!=Failed,status.phase!=Succeeded`, plus `spec.hostNetwork=false` without `-n` |
 | `max-pods`        | `status.phase!=Failed,status.phase!=Succeeded`                                             |
+| `pods-per-node`   | `status.phase!=Failed,status.phase!=Succeeded`                                             |
+| `spread`          | `status.phase!=Failed,status.phase!=Succeeded`                                             |
+| `unused-config`   | `type!=helm.sh/release.v1,type!=kubernetes.io/service-account-token` on secrets            |
 
 Pushdown only works for the [field selectors the apiserver actually
 supports](../internal/view/fake_test.go) - `podFields` mirrors the pod set, and
@@ -239,9 +246,18 @@ All columnar output goes through `kube.NewTable(out, painter, headers...)`.
   `Flush`, auto-detecting numeric columns so counts order by value. `SortRank`
   registers a custom key for a column whose alphabetical order is meaningless -
   used by verdict commands to order a `VERDICT` column worst-first.
+  `SortQuantity` and `SortAge` do the same for columns of Kubernetes quantities
+  (`250m`, `1Gi`) and ages (`3h20m`): a new column of either kind needs the call,
+  or it sorts as text. Placeholders (`-`, `none`) sort first.
+- **Sanitized cells.** `Row` escapes control characters and any escape sequence
+  other than the `Painter`'s own colors: cell content is written by whoever can
+  write to the cluster. `Multiline()` lets newlines and tabs through, for the
+  one table that prints raw values (`secret <name> all`).
 - **Name filter.** `FilterBy(columns, names)` drops, at `Flush` and before the
   sort, every row where none of the columns matches one of the names
-  (`path.Match` globs, ANSI stripped). Absent columns or no names keep all rows.
+  (`path.Match` globs, ANSI stripped, except that `*` also crosses `/` and a
+  pattern may match the last `/` segment alone). Absent columns or no names
+  keep all rows.
 - **Hidden rows.** `HideRows(column, hide, note)` drops, after the name filter,
   the rows whose cell matches `hide`, and writes a muted `N rows hidden <note>`
   line under the table so the drop is never silent.
@@ -339,13 +355,20 @@ two verdict columns, so `flushNetpol` registers a rank on both `INGRESS` and
 - `nodeStatus(n)` returns `Ready` / `NotReady` / `Unknown`. `Unknown` is kept
   distinct on purpose: it means the kubelet stopped reporting altogether (the
   state that starts the eviction clock), not a kubelet answering unready.
-- `bothLists(listA, listB)` runs two independent list calls concurrently and
-  returns the first error. `max-pods` and `spread` each need nodes _and_ pods with
-  no dependency between them; issued in sequence, the smaller list's latency is
+- `bothLists(ctx, listA, listB)` runs two independent list calls concurrently,
+  cancels the other when one fails, and returns the first real error.
+  `max-pods` and `spread` each need nodes _and_ pods with no dependency between
+  them; issued in sequence, the smaller list's latency is
   pure addition (measured ~14% and ~10% of total on a 6300-pod cluster).
-  `kube.Concurrent(fns...)` is the n-way form. `builtinWorkloads.listers` and
+  `kube.Concurrent(ctx, fns...)` is the n-way form. `builtinWorkloads.listers` and
   `optionalCRD` supply the calls shared by `--by-owner`, `rollouts`,
   `unused-config` and `certs`.
+- `tolerateForbidden(list, err)` turns a refused list into an empty one, for a
+  list that only adds detail: `spread` and `terminating` read nodes that way, so
+  a namespaced role loses the zone or the blocker, not the table.
+- `finished(p)` / `activePodsSelector` are the two halves of "skip Failed and
+  Succeeded pods"; `isSidecar(init)` spots a native sidecar, which counts as a
+  long-running container in `probes`.
 - `nodeTable(ctx, c, f, out, headers, row)` renders one row per node for the
   node inventory views; `renderNodes` is the same for a caller that lists the
   nodes itself (`node-ips`).

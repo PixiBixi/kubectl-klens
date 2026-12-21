@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"flag"
@@ -58,10 +59,10 @@ type Command struct {
 	// a name or glob, and a row stays when one of these columns (lowercased
 	// headers) matches one. Guarded by TestNameColumnsMatchHeaders.
 	NameColumns []string
-	// OwnArgs marks a command that interprets its positional args itself (a
-	// node, a secret). A command with neither this nor NameColumns rejects args
-	// instead of silently ignoring them.
-	OwnArgs bool
+	// OwnArgs is how many positional args the command interprets itself (a node,
+	// a secret and its key). Args past it, or on a command with neither this nor
+	// NameColumns, are rejected instead of silently ignored.
+	OwnArgs int
 }
 
 // commands is the registry of every subcommand. Built once at init; callers
@@ -71,16 +72,16 @@ var commands = []Command{
 	{Name: "taints", Summary: "List taints of all nodes", Run: view.Taints, SortColumns: []string{"name", "taints"}, IgnoresNamespace: true, NameColumns: []string{"name"}},
 	{Name: "capacity", Summary: "Show CPU/memory capacity and allocatable per node", Run: view.Capacity, SortColumns: []string{"name", "cpu_cap", "cpu_alloc", "mem_cap", "mem_alloc"}, IgnoresNamespace: true, NameColumns: []string{"name"}},
 	{Name: "zones", Summary: "Show region and zone per node", Run: view.Zones, SortColumns: []string{"name", "region", "zone"}, IgnoresNamespace: true, NameColumns: []string{"name"}},
-	{Name: "node-ips", Summary: "Show internal and external IP per node; a node name narrows it to that node", Run: view.NodeIPs, SortColumns: []string{"name", "class", "internal-ip", "external-ip"}, IgnoresNamespace: true, OwnArgs: true},
+	{Name: "node-ips", Summary: "Show internal and external IP per node; a node name narrows it to that node", Run: view.NodeIPs, SortColumns: []string{"name", "class", "internal-ip", "external-ip"}, IgnoresNamespace: true, OwnArgs: 1},
 	{Name: "pods-per-node", Summary: "Count pods per node", Run: view.PodsPerNode, SortColumns: []string{"node", "pods"}, NameColumns: []string{"node"}},
 	{Name: "max-pods", Summary: "Show pod ceiling (allocatable), current count, and free slots per node", Run: view.MaxPods, SortColumns: []string{"node", "maxpods", "used", "free"}, Watch: true, IgnoresNamespace: true, NameColumns: []string{"node"}},
 	{Name: "node-conditions", Summary: "Show node readiness and memory/disk/pid pressure", Run: view.NodeConditions, SortColumns: []string{"name", "status", "memory", "disk", "pid"}, Watch: true, IgnoresNamespace: true, NameColumns: []string{"name"}},
 	{Name: "reqlim", Summary: "Show requests/limits per container in the current namespace (-A for all; -A excludes system namespaces)", Run: view.Reqlim, CurrentNSDefault: true, SortColumns: []string{"ns", "pod", "workload", "container", "kind", "req_cpu", "lim_cpu", "req_mem", "lim_mem"}, ByOwner: true, NameColumns: []string{"pod", "workload"}},
 	{Name: "no-limits", Summary: "List containers missing CPU/memory limits in the current namespace (-A for all; -A excludes system namespaces)", Run: view.NoLimits, CurrentNSDefault: true, SortColumns: []string{"ns", "pod", "workload", "container", "kind", "missing"}, ByOwner: true, NameColumns: []string{"pod", "workload"}},
 	{Name: "no-requests", Summary: "List containers missing CPU/memory requests in the current namespace (-A for all; -A excludes system namespaces)", Run: view.NoRequests, CurrentNSDefault: true, SortColumns: []string{"ns", "pod", "workload", "container", "kind", "missing"}, ByOwner: true, NameColumns: []string{"pod", "workload"}},
-	{Name: "images", Summary: "List images per container per pod in the current namespace (-A for all)", Run: view.Images, CurrentNSDefault: true, SortColumns: []string{"podname", "workload", "container", "kind", "pull", "image", "tag"}, ByOwner: true, NameColumns: []string{"podname", "workload"}},
+	{Name: "images", Summary: "List images per container per pod in the current namespace (-A for all)", Run: view.Images, CurrentNSDefault: true, SortColumns: []string{"ns", "podname", "workload", "container", "kind", "pull", "image", "tag"}, ByOwner: true, NameColumns: []string{"podname", "workload"}},
 	{Name: "image-count", Summary: "Count image occurrences split by registry/image/tag across the cluster", Run: view.ImageCount, SortColumns: []string{"count", "registry", "image", "tag"}, NameColumns: []string{"image"}},
-	{Name: "on-node", Summary: "List pods scheduled on a given node", Run: view.OnNode, SortColumns: []string{"ns", "pod", "status", "node"}, OwnArgs: true},
+	{Name: "on-node", Summary: "List pods scheduled on a given node", Run: view.OnNode, SortColumns: []string{"ns", "pod", "status", "node"}, OwnArgs: 1},
 	{Name: "restarts", Summary: "List containers that have restarted, with the crash reason, in the current namespace (-A for all)", Run: view.Restarts, CurrentNSDefault: true, SortColumns: []string{"ns", "pod", "container", "kind", "restarts", "state", "exit", "last"}, Watch: true, NameColumns: []string{"pod"}},
 	{Name: "pvc", Summary: "List PVCs bound to a pod and node, with their storage class and size, in the current namespace (-A for all)", Run: view.Pvc, CurrentNSDefault: true, SortColumns: []string{"ns", "pod", "node", "pvc", "class", "capacity"}, NameColumns: []string{"pvc", "pod"}},
 	{Name: "pvc-unused", Summary: "List PVCs no pod mounts, with the reason they are still around, in the current namespace (-A for all)", Run: view.PvcUnused, CurrentNSDefault: true, SortColumns: []string{"ns", "pvc", "status", "capacity", "class", "volume", "verdict"}, NameColumns: []string{"pvc"}},
@@ -92,7 +93,7 @@ var commands = []Command{
 	{Name: "svc-backends", Summary: "List services with the pods actually behind them and a wiring verdict in the current namespace (-A for all)", Run: view.SvcBackends, CurrentNSDefault: true, SortColumns: []string{"ns", "service", "type", "selector", "ready", "notready", "verdict"}, Watch: true, NameColumns: []string{"service"}},
 	{Name: "ingress", Summary: "Flatten ingress rules with backend and TLS checks in the current namespace (-A for all)", Run: view.Ingress, CurrentNSDefault: true, SortColumns: []string{"ns", "ingress", "class", "host", "path", "backend", "tls", "verdict"}, NameColumns: []string{"ingress"}},
 	{Name: "pdb", Summary: "List PodDisruptionBudgets with a drain-safety verdict in the current namespace (-A for all)", Run: view.Pdb, CurrentNSDefault: true, SortColumns: []string{"ns", "name", "policy", "expected", "desired", "healthy", "allowed", "verdict"}, NameColumns: []string{"name"}},
-	{Name: "netpol", Summary: "Show NetworkPolicy coverage per namespace, or per pod with -n, with an ingress/egress verdict (cluster-wide)", Run: view.Netpol, SortColumns: []string{"ns", "policies", "pods", "ingress", "egress"}},
+	{Name: "netpol", Summary: "Show NetworkPolicy coverage per namespace, or per pod with -n, with an ingress/egress verdict (cluster-wide)", Run: view.Netpol, SortColumns: []string{"ns", "policies", "pods", "pod", "ingress", "egress"}},
 	{Name: "pending", Summary: "List Pending pods with the synthesized blocking reason in the current namespace (-A for all; -A excludes system namespaces)", Run: view.Pending, CurrentNSDefault: true, SortColumns: []string{"ns", "pod", "node", "reason"}, Watch: true, NameColumns: []string{"pod"}},
 	{Name: "hpa", Summary: "List HorizontalPodAutoscalers with an autoscaling verdict in the current namespace (-A for all)", Run: view.Hpa, CurrentNSDefault: true, SortColumns: []string{"ns", "name", "ref", "targets", "min", "max", "current", "desired", "verdict"}, NameColumns: []string{"name"}},
 	{Name: "spread", Summary: "Show replica placement across nodes/zones with a single-point-of-failure verdict in the current namespace (-A for all)", Run: view.Spread, CurrentNSDefault: true, SortColumns: []string{"ns", "workload", "replicas", "nodes", "zones", "verdict"}, NameColumns: []string{"workload"}},
@@ -101,9 +102,9 @@ var commands = []Command{
 	{Name: "probes", Summary: "List containers' readiness/liveness/startup probes with a reliability verdict in the current namespace (-A for all; -A excludes system namespaces)", Run: view.Probes, CurrentNSDefault: true, SortColumns: []string{"ns", "pod", "workload", "container", "readiness", "liveness", "startup", "verdict"}, ByOwner: true, NameColumns: []string{"pod", "workload"}},
 	{Name: "terminating", Summary: "List pods and namespaces stuck being deleted, with the blocker (cluster-wide)", Run: view.Terminating, SortColumns: []string{"kind", "ns", "name", "stuck-for", "blocker", "finalizers", "verdict"}, Watch: true, NameColumns: []string{"name"}},
 	{Name: "autoscaler", Summary: "Print the cluster-autoscaler status (kube-system)", Run: view.Autoscaler, SortColumns: []string{"nodegroup", "health", "ready", "target", "min", "max", "scaleup", "scaledown", "last-change"}, Watch: true, IgnoresNamespace: true, NameColumns: []string{"nodegroup"}},
-	{Name: "unused-config", Summary: "List ConfigMaps and Secrets nothing references in the current namespace (-A for all; -A excludes system namespaces)", Run: view.UnusedConfig, CurrentNSDefault: true, SortColumns: []string{"ns", "kind", "name", "type", "owner"}, NameColumns: []string{"name"}},
-	{Name: "certs", Summary: "List TLS secrets with their certificate expiry and a renewal verdict in the current namespace (-A for all); a secret name prints all its names", Run: view.Certs, CurrentNSDefault: true, SortColumns: []string{"ns", "secret", "names", "issuer", "not_after", "in", "verdict"}, OwnArgs: true},
-	{Name: "secret", Summary: "Browse secrets interactively (pick secret, then key); args skip the pickers", Run: view.Secret, CurrentNSDefault: true, OwnArgs: true},
+	{Name: "unused-config", Summary: "List ConfigMaps and Secrets nothing references in the current namespace (-A for all; -A excludes system namespaces)", Run: view.UnusedConfig, CurrentNSDefault: true, SortColumns: []string{"ns", "kind", "name", "type", "owner", "size", "age"}, NameColumns: []string{"name"}},
+	{Name: "certs", Summary: "List TLS secrets with their certificate expiry and a renewal verdict in the current namespace (-A for all); a secret name prints all its names", Run: view.Certs, CurrentNSDefault: true, SortColumns: []string{"ns", "secret", "names", "issuer", "not_after", "in", "verdict"}, OwnArgs: 1},
+	{Name: "secret", Summary: "Browse secrets interactively (pick secret, then key); args skip the pickers", Run: view.Secret, CurrentNSDefault: true, OwnArgs: 2},
 }
 
 // globalFlag is a flag shared by every subcommand. The globalFlags table is the
@@ -211,7 +212,10 @@ func (a App) Run(args []string) int {
 		return 1
 	}
 	fs := flag.NewFlagSet("klens "+cmd.Name, flag.ContinueOnError)
-	fs.SetOutput(a.Err)
+	// Held back until the outcome is known: help was asked for and goes to
+	// stdout, a bad flag is an error and goes to stderr.
+	var flagOut bytes.Buffer
+	fs.SetOutput(&flagOut)
 	var f kube.Flags
 	for _, gf := range globalFlags {
 		gf.register(fs, &f, gf.help)
@@ -228,7 +232,12 @@ func (a App) Run(args []string) int {
 		}
 	}
 	pos, err := parseInterspersed(fs, args[1:])
-	if err != nil {
+	switch {
+	case errors.Is(err, flag.ErrHelp):
+		fmt.Fprint(a.Out, flagOut.String())
+		return 0
+	case err != nil:
+		fmt.Fprint(a.Err, flagOut.String())
 		return 1
 	}
 	switch {
@@ -239,7 +248,11 @@ func (a App) Run(args []string) int {
 			}
 		}
 		f.Names, f.NameColumns = pos, cmd.NameColumns
-	case len(pos) > 0 && !cmd.OwnArgs:
+	case cmd.OwnArgs > 0:
+		if len(pos) > cmd.OwnArgs {
+			return a.fail("%s takes at most %d argument(s), got extra %q", cmd.Name, cmd.OwnArgs, strings.Join(pos[cmd.OwnArgs:], " "))
+		}
+	case len(pos) > 0:
 		return a.fail("%s does not take a name (got %q)", cmd.Name, strings.Join(pos, " "))
 	}
 	if f.Sort != "" && !slices.Contains(cmd.SortColumns, f.Sort) {

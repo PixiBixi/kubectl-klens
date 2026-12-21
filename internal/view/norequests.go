@@ -13,7 +13,7 @@ import (
 // excluded from the -A view); without requests the scheduler cannot bin-pack or
 // reserve for them, hurting both packing efficiency and reliability.
 func NoRequests(ctx context.Context, c kube.Clients, f kube.Flags, args []string, out io.Writer) error {
-	return reportMissing(ctx, c, f, out, func(ctr *corev1.Container) corev1.ResourceList {
-		return ctr.Resources.Requests
+	return reportMissing(ctx, c, f, out, func(r *corev1.ResourceRequirements) corev1.ResourceList {
+		return r.Requests
 	})
 }

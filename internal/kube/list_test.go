@@ -1,6 +1,7 @@
 package kube
 
 import (
+	"context"
 	"errors"
 	"strconv"
 	"sync"
@@ -188,5 +189,25 @@ func TestListAllBoundsInFlight(t *testing.T) {
 	// A bound that never binds would make the test vacuous.
 	if peak < 2 {
 		t.Fatalf("peak concurrency %d: the requests never overlapped, the test proves nothing", peak)
+	}
+}
+
+// TestConcurrentCancelsSiblings: the first error comes back at once, as itself,
+// not after the slow call next to it nor as that call's cancellation.
+func TestConcurrentCancelsSiblings(t *testing.T) {
+	boom := errors.New("boom")
+	err := Concurrent(t.Context(),
+		func(ctx context.Context) error {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(10 * time.Second):
+				return errors.New("never canceled")
+			}
+		},
+		func(context.Context) error { return boom },
+	)
+	if !errors.Is(err, boom) {
+		t.Fatalf("got %v, want the first real error", err)
 	}
 }

@@ -31,7 +31,7 @@ func Pdb(ctx context.Context, c kube.Clients, f kube.Flags, args []string, out i
 	list := make([]entry, 0, len(pdbs))
 	for i := range pdbs {
 		p := &pdbs[i]
-		v, sev := pdbVerdict(p.Status)
+		v, sev := pdbVerdict(p)
 		list = append(list, entry{p, v, sev})
 	}
 	slices.SortStableFunc(list, func(a, b entry) int { return byNsName(&a.pdb.ObjectMeta, &b.pdb.ObjectMeta) })
@@ -52,14 +52,17 @@ func Pdb(ctx context.Context, c kube.Clients, f kube.Flags, args []string, out i
 		)
 	}
 	t.FilterBy(f.NameColumns, f.Names)
-	return flushVerdicts(t, f.Sort, "NO-GUARD", "PERMABLOCK", "BLOCKED", "AT-FLOOR", "ORPHAN", "OK")
+	return flushVerdicts(t, f.Sort, "NO-GUARD", "PERMABLOCK", "BLOCKED", "NOT-OBSERVED", "AT-FLOOR", "ORPHAN", "OK")
 }
 
 // pdbVerdict classifies a PDB's drain-safety state from its status fields. The
 // first matching rule wins; the rules are total, so a verdict is always
 // returned. sev is one of ok/warn/bad/muted.
-func pdbVerdict(s policyv1.PodDisruptionBudgetStatus) (verdict, sev string) {
+func pdbVerdict(p *policyv1.PodDisruptionBudget) (verdict, sev string) {
+	s := &p.Status
 	switch {
+	case s.ObservedGeneration < p.Generation:
+		return "NOT-OBSERVED", "bad" // the status predates the spec, and evictions are refused until it catches up
 	case s.ExpectedPods == 0:
 		return "ORPHAN", "muted" // selects no pods: inert, often a stale selector
 	case s.DesiredHealthy == 0 && s.ExpectedPods >= 2:

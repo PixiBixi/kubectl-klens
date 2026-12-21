@@ -29,14 +29,18 @@ benchstat old.txt new.txt
 ```
 
 `internal/kube` holds micro-benchmarks (`visibleWidth`, `Table.Flush`);
-`internal/view/bench_test.go` runs whole `RunFunc`s end to end.
+`internal/view/bench_test.go` runs whole `RunFunc`s end to end on a fake
+clientset; `internal/view/wire_bench_test.go` (`BenchmarkWire*`) runs them
+against a stub apiserver over loopback HTTP, and reports `wire-KiB/op` and
+`requests/op`. Use the last one for anything that changes what is fetched: a
+field selector, one more list, a cancelled request.
 
-**What they cannot tell you:** the fake clientset serves from memory, so there is
-no apiserver latency and no protobuf decode - the two things that dominate a real
-run - and it DeepCopies every object it hands out, which a real client does not.
-Treat the numbers as a _local processing_ ratchet, never as a wall-clock
-prediction. Always compare with `benchstat` over `COUNT=6`; single runs on a
-laptop swing 10%.
+**What the fake cannot tell you:** the fake clientset serves from memory, so
+there is no apiserver latency and no protobuf decode - the two things that
+dominate a real run - and it DeepCopies every object it hands out, which a real
+client does not. Treat the numbers as a _local processing_ ratchet, never as a
+wall-clock prediction. Always compare with `benchstat` over `COUNT=6`; single
+runs on a laptop swing 10%.
 
 ## The pattern that pays: lazy and narrowed lists
 
@@ -67,10 +71,23 @@ paid only on the path that has rows, which narrowing then more than refunds.
 case that is slower than before, ~52ms against ~34ms, and it is not a real
 cluster state.
 
-`pvc-unused` follows the same pattern through the same `podsForClaims`: claims
+`pvc-unused` follows the same pattern through the same `narrowScope`: claims
 first, then pods only in the namespaces holding one, none at all without a
 claim. On kwok (6400 pods, 40 claims), interleaved runs: 237 ms / 236 ms CPU /
 128 MiB down to 52 ms / 73 ms / 63 MiB.
+
+Its third step is lazy too. Telling `ORPHAN` from `IDLE` (a CronJob between two
+runs, a Deployment at zero) needs the pod templates, five more lists, so they
+are read only in the namespaces where a bound claim has no pod.
+`BenchmarkWirePvcUnused`, 500 claims, 20 ms per list:
+
+| Case                    | requests | sec/op      | wire             |
+| ----------------------- | -------- | ----------- | ---------------- |
+| every claim mounted     | 3 -> 2   | 45 -> 45 ms | -                |
+| one bound claim without | 3 -> 7   | 45 -> 67 ms | 163 -> 179 KiB   |
+
+That is a cost, one more round trip, paid for not calling a claim in use an
+orphan. Reading the templates up front would charge it to every run.
 
 **Narrow with `-n <glob>`.** The same lever, handed to the user: `-n 'be-*'`
 expands to the matched namespaces and issues one List each instead of a
@@ -117,9 +134,32 @@ the workload's **desired** spec (a rollout in flight shows only the new
 one, a pod mutated after creation is invisible); without it, it is what is
 actually **running**. Neither mode replaces the other.
 
-**Also push filters server-side** where a field selector exists: `defaultsa`,
-`on-node`, `pending` and `nodeips` do. There is no selector for
-`metadata.deletionTimestamp`, which is why `terminating` has to sweep every pod.
+**Also push filters server-side** where a field selector exists; the
+[pushdown table](architecture.md#listing-paging-and-pushdown-internalkubelistgo)
+lists the views that do. There is no selector for `metadata.deletionTimestamp`,
+which is why `terminating` has to sweep every pod.
+
+The largest win is `unused-config`, which discarded Helm releases and
+ServiceAccount tokens after downloading them. `type!=` on both leaves them on
+the server. `BenchmarkWireUnusedConfig` (1000 secrets: 400 Opaque of 1 KiB, 400
+Helm releases of 60 KiB, 200 tokens of 3 KiB), medians of 6 interleaved runs on
+an Apple M4:
+
+| Metric    | before    | after    | change |
+| --------- | --------- | -------- | ------ |
+| wire      | 24.5 MiB  | 0.41 MiB | -98.3% |
+| B/op      | 81.3 MiB  | 3.84 MiB | -95.3% |
+| allocs/op | 15.3k     | 9.35k    | -39%   |
+| sec/op    | 11.8 ms   | 1.3 ms   | -89%   |
+
+The ratio follows the share of Helm releases in the cluster, so read it as the
+shape of the gain, not as a promise. The payload that no longer crosses the wire
+is also secret material that klens had no use for.
+
+**Stop at the first error.** `kube.Concurrent` cancels the sibling lists when
+one fails: the command is going to print that error whatever the others return.
+`BenchmarkWireForbidden` (secrets refused, pod list taking 300 ms): 302 ms ->
+0.6 ms to the error message.
 
 ## Client configuration
 
@@ -234,6 +274,13 @@ up to half the CPU, a cliff that 400 does not have.
 Net on `BenchmarkTableFlush` (20k rows, 8 columns): 20061 -> 67 allocs/op
 (-99.7%), -43.7% B/op, -13.6% sec/op.
 
+`Row` then gave some of it back on purpose: every cell is checked for control
+characters, because names, messages and annotations come from whoever can write
+to the cluster and an escape sequence in one would drive the reader's terminal.
+Same benchmark, 12 runs: 5.64 -> 6.69 ms (+18.8%), allocations unchanged, about
+1 ms for 160k cells. A plain printable-ASCII cell takes a shortcut; without it
+the cost was +43%.
+
 ## Bounding the burst
 
 `cfg.QPS = -1` removes client-side throttling, which is right for a one-shot
@@ -276,5 +323,6 @@ Do not re-litigate these without a new measurement:
 | Padding without `strings.Repeat` in `writeLine`   | Already free: the 67 remaining allocations in `Flush` show the compiler stack-allocates it.                                                                                                        |
 | Forcing protobuf explicitly                       | No-op, already negotiated.                                                                                                                                                                         |
 | Deferring `terminating`'s node list               | ~10% of a command dominated by its pod list. Below the bar for the added branch.                                                                                                                   |
+| Reading pod templates up front in `pvc-unused`    | Five more lists on every run, for an answer needed only when a bound claim has no pod. Kept lazy, see above.                                                                                       |
 | `sync.Pool` anywhere                              | Nothing is reused across requests in a process that exits in seconds.                                                                                                                              |
 | Passing `kube.Flags` by value to a per-row helper | +3.6% on `BenchmarkReqlim` (p=0.015, B/op and allocs/op identical) against passing the one field it reads. `Flags` is ~120 bytes: anything called once per object takes the field, not the struct. |

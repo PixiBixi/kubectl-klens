@@ -113,3 +113,43 @@ func TestSecretKeyNotFound(t *testing.T) {
 		t.Fatalf("expected not-found error, got %v", err)
 	}
 }
+
+// TestSecretAcrossNamespaces: a Get needs a namespace, so a wider scope looks the
+// name up, and refuses to choose between several.
+func TestSecretAcrossNamespaces(t *testing.T) {
+	c := clients(fake.NewClientset(
+		secretWith("once", "a", corev1.SecretTypeOpaque, map[string][]byte{"k": []byte("v")}),
+		secretWith("twice", "a", corev1.SecretTypeOpaque, nil),
+		secretWith("twice", "b", corev1.SecretTypeOpaque, nil),
+	))
+	run := func(args ...string) (string, error) {
+		var buf bytes.Buffer
+		err := Secret(context.Background(), c, kube.Flags{AllNamespaces: true}, args, &buf)
+		return buf.String(), err
+	}
+	if out, err := run("once", "k"); err != nil || out != "v\n" {
+		t.Errorf("got (%q, %v), want the value", out, err)
+	}
+	if _, err := run("twice", "k"); err == nil || !strings.Contains(err.Error(), "a, b") {
+		t.Errorf("want an error naming both namespaces, got %v", err)
+	}
+	if _, err := run("never", "k"); err == nil {
+		t.Error("want an error for an unknown secret")
+	}
+}
+
+func TestSecretAll(t *testing.T) {
+	var buf bytes.Buffer
+	pem := secretWith("s", "a", corev1.SecretTypeOpaque, map[string][]byte{"k": []byte("one\ntwo\x1b[2J")})
+	if err := emitValue(&buf, kube.Painter{}, pem, "all"); err != nil {
+		t.Fatal(err)
+	}
+	if out := buf.String(); !strings.Contains(out, "one\ntwo") || strings.Contains(out, "\x1b") {
+		t.Errorf("want newlines kept and escapes neutralized, got %q", out)
+	}
+	buf.Reset()
+	named := secretWith("s", "a", corev1.SecretTypeOpaque, map[string][]byte{"all": []byte("v"), "k": []byte("w")})
+	if err := emitValue(&buf, kube.Painter{}, named, "all"); err != nil || buf.String() != "v\n" {
+		t.Errorf("a key named all wins over the keyword, got (%q, %v)", buf.String(), err)
+	}
+}

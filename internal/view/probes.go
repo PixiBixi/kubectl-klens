@@ -44,8 +44,7 @@ func Probes(ctx context.Context, c kube.Clients, f kube.Flags, args []string, ou
 		if !specKnows(p, "probes") {
 			continue
 		}
-		for i := range p.Spec.Containers {
-			ctr := &p.Spec.Containers[i]
+		for ctr := range steadyContainers(&p.Spec) {
 			v, sev := probesVerdict(ctr.ReadinessProbe != nil, ctr.LivenessProbe != nil)
 			list = append(list, entry{p, ctr, v, sev})
 		}

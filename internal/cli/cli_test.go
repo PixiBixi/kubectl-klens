@@ -195,16 +195,15 @@ func TestSortColumnsMatchHeaders(t *testing.T) {
 		// The positional arg is a node name for the commands that take one, and
 		// node-ips errors out when it names nothing, so back it with a node.
 		objs := []runtime.Object{&corev1.Node{Name: "dummy"}}
-		// --by-owner renames the pod column to WORKLOAD, so the declared set
-		// only fully appears across both modes; a column has to be a header in
-		// at least one of them.
+		// --by-owner renames the pod column to WORKLOAD and netpol has another
+		// table for a single namespace, so the declared set only fully appears
+		// across modes; a column has to be a header in at least one of them.
 		got := map[string]bool{}
-		for _, byOwner := range []bool{false, true} {
-			if byOwner && !c.ByOwner {
+		for _, flags := range []kube.Flags{{}, {ByOwner: true}, {Namespace: "default"}} {
+			if flags.ByOwner && !c.ByOwner {
 				continue
 			}
 			var buf bytes.Buffer
-			flags := kube.Flags{ByOwner: byOwner}
 			if err := c.Run(context.Background(), kube.Clients{Interface: fake.NewClientset(objs...)}, flags, []string{"dummy"}, &buf); err != nil {
 				t.Fatalf("%s: run failed: %v", c.Name, err)
 			}
@@ -229,7 +228,7 @@ func TestNameColumnsMatchHeaders(t *testing.T) {
 		if len(c.NameColumns) == 0 || c.Name == "autoscaler" {
 			continue // autoscaler: see TestAutoscalerSortColumnsMatchHeaders
 		}
-		if c.OwnArgs {
+		if c.OwnArgs > 0 {
 			t.Errorf("%s: sets both NameColumns and OwnArgs", c.Name)
 		}
 		seen := map[string]bool{}
@@ -759,5 +758,27 @@ func TestRunRejectsByOwnerOnUnsupportedCommand(t *testing.T) {
 	var out, errw bytes.Buffer
 	if code := testApp(&out, &errw).Run([]string{"nodes", "--by-owner"}); code != 1 {
 		t.Fatalf("want exit 1, got %d", code)
+	}
+}
+
+func TestOwnArgsRejectsExtras(t *testing.T) {
+	for _, args := range [][]string{
+		{"on-node", "a", "b"}, {"node-ips", "a", "b"}, {"certs", "a", "b"}, {"secret", "a", "k", "x"},
+	} {
+		var out, errw bytes.Buffer
+		if code := testApp(&out, &errw).Run(args); code != 1 || !strings.Contains(errw.String(), "at most") {
+			t.Errorf("%v: code %d, stderr %q", args, code, errw.String())
+		}
+	}
+}
+
+func TestCommandHelp(t *testing.T) {
+	var out, errw bytes.Buffer
+	if code := testApp(&out, &errw).Run([]string{"nodes", "--help"}); code != 0 || errw.Len() > 0 || !strings.Contains(out.String(), "-sort") {
+		t.Errorf("--help: code %d, stdout %q, stderr %q", code, out.String(), errw.String())
+	}
+	out.Reset()
+	if code := testApp(&out, &errw).Run([]string{"nodes", "--nope"}); code != 1 || out.Len() > 0 || errw.Len() == 0 {
+		t.Errorf("bad flag: code %d, stdout %q, stderr %q", code, out.String(), errw.String())
 	}
 }

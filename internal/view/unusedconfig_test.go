@@ -3,6 +3,7 @@ package view
 import (
 	"bytes"
 	"context"
+	"io"
 	"strings"
 	"testing"
 
@@ -11,6 +12,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/PixiBixi/kubectl-klens/internal/kube"
@@ -282,5 +287,65 @@ func TestUnusedConfigArgMatchIsWholeToken(t *testing.T) {
 	}
 	if !strings.Contains(buf.String(), "operator") {
 		t.Fatalf("a substring must not count as a reference:\n%s", buf.String())
+	}
+}
+
+func TestUnusedConfigPushesSecretSelectorDown(t *testing.T) {
+	c := fake.NewClientset()
+	if err := UnusedConfig(context.Background(), clients(c), kube.Flags{}, nil, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	assertFieldSelector(t, c, "secrets", "type!=helm.sh/release.v1,type!=kubernetes.io/service-account-token")
+}
+
+// TestUnusedConfigIndirectReferences covers the references that sit outside a
+// pod's mounts and env: controllers read these secrets on their own.
+func TestUnusedConfigIndirectReferences(t *testing.T) {
+	var objs []runtime.Object
+	for _, name := range []string{"basic-auth", "gw-tls", "ceph-key", "rollout-env", "leftover"} {
+		objs = append(objs, secretWith(name, "prod", corev1.SecretTypeOpaque, nil))
+	}
+	objs = append(objs,
+		secretWith("client-ca", "shared", corev1.SecretTypeOpaque, nil),
+		cmWith("tcp-services", "shared", nil),
+		&networkingv1.Ingress{Namespace: "prod", Name: "web", Annotations: map[string]string{
+			"nginx.ingress.kubernetes.io/auth-secret":     "basic-auth",
+			"nginx.ingress.kubernetes.io/auth-tls-secret": "shared/client-ca",
+		}},
+		&corev1.Pod{Namespace: "prod", Name: "ctl", Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "c", Args: []string{"--tcp-services-configmap=shared/tcp-services"}}},
+			Volumes: []corev1.Volume{{
+				Name: "v", CephFS: &corev1.CephFSVolumeSource{SecretRef: &corev1.LocalObjectReference{Name: "ceph-key"}},
+			}},
+		}},
+	)
+	gw := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "gateway.networking.k8s.io/v1", "kind": "Gateway",
+		"metadata": map[string]any{"name": "edge", "namespace": "infra"},
+		"spec": map[string]any{"listeners": []any{map[string]any{"tls": map[string]any{
+			"certificateRefs": []any{map[string]any{"name": "gw-tls", "namespace": "prod"}},
+		}}}},
+	}}
+	ro := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "argoproj.io/v1alpha1", "kind": "Rollout",
+		"metadata": map[string]any{"name": "canary", "namespace": "prod"},
+		"spec": map[string]any{"template": map[string]any{"spec": map[string]any{"containers": []any{map[string]any{
+			"name": "c", "envFrom": []any{map[string]any{"secretRef": map[string]any{"name": "rollout-env"}}},
+		}}}}},
+	}}
+	c := clients(fake.NewClientset(objs...))
+	c.Dynamic = dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{gatewayGVR: "GatewayList", rolloutGVR: "RolloutList"}, ro)
+	// Created, not seeded: the fake guesses "gatewaies" as the plural.
+	if _, err := c.Dynamic.Resource(gatewayGVR).Namespace("infra").Create(context.Background(), gw, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if err := UnusedConfig(context.Background(), c, kube.Flags{}, nil, &buf); err != nil {
+		t.Fatal(err)
+	}
+	out := strings.TrimSpace(buf.String())
+	if strings.Count(out, "\n") != 1 || !strings.Contains(out, "leftover") {
+		t.Fatalf("want the leftover alone:\n%s", out)
 	}
 }

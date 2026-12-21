@@ -13,8 +13,7 @@ import (
 // init and ephemeral containers - their images are pulled and run on the node
 // like any other, so an unpatched init image has to be visible here. --by-owner
 // reads the workload specs instead of the running pods; see Reqlim's doc
-// comment. Note this view is not namespace-scoped by default (unlike the other
-// five --by-owner views), so kube-system is never excluded here.
+// comment. System namespaces are never hidden here: their images are pulled too.
 func Images(ctx context.Context, c kube.Clients, f kube.Flags, args []string, out io.Writer) error {
 	pods, err := podsForView(ctx, c, f)
 	if err != nil {
@@ -22,11 +21,11 @@ func Images(ctx context.Context, c kube.Clients, f kube.Flags, args []string, ou
 	}
 	paint := kube.NewPainter(f)
 	t := kube.NewTable(out, paint, slices.Concat(
-		[]string{podColumn(f, "PODNAME")}, ownerHeaders(f),
+		[]string{"NS", podColumn(f, "PODNAME")}, ownerHeaders(f),
 		[]string{"CONTAINER", "KIND", "PULL", "IMAGE", "TAG"},
 	)...)
 	// Reused row buffer; see Reqlim for why this is not a slices.Concat.
-	row := make([]string, 0, 7)
+	row := make([]string, 0, 8)
 	for i := range pods {
 		p := &pods[i]
 		// An unset image would render as an empty repository on the "latest"
@@ -36,7 +35,7 @@ func Images(ctx context.Context, c kube.Clients, f kube.Flags, args []string, ou
 		}
 		for _, pc := range podContainers(p) {
 			image, tag := splitImageTag(pc.Spec.Image)
-			row = append(row[:0], p.Name)
+			row = append(row[:0], p.Namespace, p.Name)
 			row = appendOwnerCells(row, paint, f.ByOwner, p)
 			row = append(row, pc.Spec.Name, pc.Kind, string(pc.Spec.ImagePullPolicy), image, latestTag(paint, tag))
 			t.Row(row...)

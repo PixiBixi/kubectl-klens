@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"slices"
 	"strings"
 	"testing"
 
@@ -295,28 +297,30 @@ func TestByOwnerReadsArgoRollouts(t *testing.T) {
 	}
 }
 
-// TestByOwnerSurvivesRolloutWithoutTemplate: a Rollout pointing at a
-// workloadRef has no inline template. That is valid, not an error, and must not
-// take the rest of the table down.
-func TestByOwnerSurvivesRolloutWithoutTemplate(t *testing.T) {
-	ref := &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": "argoproj.io/v1alpha1",
-		"kind":       "Rollout",
-		"metadata":   map[string]any{"name": "refd", "namespace": "prod"},
-		"spec":       map[string]any{"workloadRef": map[string]any{"kind": "Deployment", "name": "api"}},
-	}}
-	c := argoClients(fake.NewClientset(specDeploy("prod", "api", 1, container("main", "100m", ""))), ref)
+// TestByOwnerRolloutWorkloadRef: a Rollout pointing at a workloadRef takes the
+// Deployment's template; a dangling ref has nothing to report and must not take
+// the rest of the table down.
+func TestByOwnerRolloutWorkloadRef(t *testing.T) {
+	ref := func(name, target string) *unstructured.Unstructured {
+		return &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "argoproj.io/v1alpha1",
+			"kind":       "Rollout",
+			"metadata":   map[string]any{"name": name, "namespace": "prod"},
+			"spec":       map[string]any{"replicas": int64(3), "workloadRef": map[string]any{"kind": "Deployment", "name": target}},
+		}}
+	}
+	c := argoClients(fake.NewClientset(specDeploy("prod", "api", 0, container("main", "100m", ""))), ref("refd", "api"), ref("dangling", "gone"))
 	var buf bytes.Buffer
 	f := kube.Flags{Namespace: "prod", ByOwner: true}
 	if err := Reqlim(context.Background(), c, f, nil, &buf); err != nil {
 		t.Fatal(err)
 	}
 	out := buf.String()
-	if strings.Contains(out, "refd") {
-		t.Fatalf("a Rollout with no inline template has no containers to report:\n%s", out)
+	if got := strings.Fields(rowFor(t, out, "refd")); !slices.Equal(got[2:6], []string{"3", "main", "app", "100m"}) {
+		t.Fatalf("want the referenced template with the Rollout's replicas, got %q", got)
 	}
-	if !strings.Contains(out, "api") {
-		t.Fatalf("the other workloads must still report:\n%s", out)
+	if strings.Contains(out, "dangling") || !strings.Contains(out, "api") {
+		t.Fatalf("want no row for a dangling ref and the others kept:\n%s", out)
 	}
 }
 
@@ -614,5 +618,45 @@ func TestSpecKnows(t *testing.T) {
 	}
 	if !specKnows(partial, "resources") {
 		t.Error("an unmarked aspect still answers")
+	}
+}
+
+// TestByOwnerDefaultsRequests: a template keeps a request unset where the pod it
+// creates gets the limit, so a limits-only workload is not missing requests.
+func TestByOwnerDefaultsRequests(t *testing.T) {
+	limited := corev1.Container{Name: "main", Resources: resourcesFor("", "1", "", "1Gi")}
+	c := clients(fake.NewClientset(specDeploy("prod", "api", 1, limited)))
+	f := kube.Flags{Namespace: "prod", ByOwner: true}
+	for name, tc := range map[string]struct {
+		run  func(context.Context, kube.Clients, kube.Flags, []string, io.Writer) error
+		want string
+	}{
+		"reqlim":      {Reqlim, "prod api 1 main app 1 1 1Gi 1Gi"},
+		"qos":         {Qos, "prod api 1 Guaranteed 1 1 1Gi 1Gi GUARANTEED"},
+		"no-requests": {NoRequests, ""},
+	} {
+		var buf bytes.Buffer
+		if err := tc.run(context.Background(), c, f, nil, &buf); err != nil {
+			t.Fatal(err)
+		}
+		_, rows, _ := strings.Cut(buf.String(), "\n")
+		if got := strings.Join(strings.Fields(rows), " "); got != tc.want {
+			t.Errorf("%s: got %q, want %q", name, got, tc.want)
+		}
+	}
+}
+
+func TestDefaultRequestsPodLevel(t *testing.T) {
+	shared := resourcesFor("", "4", "", "8Gi")
+	spec := &corev1.PodSpec{
+		Resources:  &shared,
+		Containers: []corev1.Container{{Name: "a", Resources: resourcesFor("1", "", "", "")}},
+	}
+	defaultRequests(spec)
+	if got := spec.Resources.Requests.Cpu().String(); got != "1" {
+		t.Errorf("cpu request = %s, want the containers' 1", got)
+	}
+	if got := spec.Resources.Requests.Memory().String(); got != "8Gi" {
+		t.Errorf("memory request = %s, want the 8Gi limit", got)
 	}
 }

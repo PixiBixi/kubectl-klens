@@ -131,8 +131,9 @@ Karpenter) and AKS. `node-ips` reads `CLASS` from the same labels:
 </details>
 
 `unused-config` scans pod *templates* as well as live pods (volumes,
-`env.valueFrom`, `envFrom`, `imagePullSecrets`, CSI secrets, ServiceAccount
-secrets, Ingress TLS, container args), skips what the platform owns
+`env.valueFrom`, `envFrom`, `imagePullSecrets`, CSI and volume credentials,
+ServiceAccount secrets, Ingress TLS and nginx secret annotations, Gateway
+certificates, container args), skips what the platform owns
 (`kube-root-ca.crt`, SA tokens, Helm history, label-selected Grafana dashboards)
 and names the owning controller. It cannot see an object a controller reads by
 fixed name, so read it as a review queue, not a delete script.
@@ -202,15 +203,16 @@ app-a-training-prod   app-a-training   1         Burstable   4        none     1
 | `pdb` † | PodDisruptionBudgets + drain-safety verdict |
 | `pending` † | Pending pods + target node + synthesized blocking reason |
 | `hpa` † | HorizontalPodAutoscalers + current/target metrics + autoscaling verdict |
-| `spread` † | replica placement across nodes/zones + SPOF verdict |
+| `spread` † | running replicas' placement across nodes/zones + SPOF verdict |
 | `probes` † | readiness/liveness/startup probes + verdict |
 | `terminating` | pods/namespaces stuck being deleted + blocker |
 | `rollouts` † | workloads not finished rolling out (+ Argo Rollouts) |
 
 </details>
 
-Argo Rollouts are read through the dynamic client: no CRD or no RBAC on it gets
-you the three built-in kinds and no `Rollout` rows, not an error.
+Argo Rollouts and Gateways are read through the dynamic client: no CRD or no
+RBAC on them drops their rows and references silently, not an error. Without
+rights on nodes, `spread` loses zones and `terminating` the node blocker.
 
 ### Secrets
 
@@ -222,12 +224,14 @@ you the three built-in kinds and no `Rollout` rows, not an error.
 | `secret` | pick a secret, then a key (interactive) |
 | `secret <name>` | pick a key of `<name>` (interactive) |
 | `secret <name> <key>` | decode and print one key's value |
-| `secret <name> all` | decode and print all keys |
+| `secret <name> all` | decode and print all keys (a key named `all` wins) |
 
 </details>
 
 Pickers only in a terminal; piped (script, CI) it falls back to plain listings.
 In a picker, `/` filters as you type. A single-key secret skips the key picker.
+With `-A` or a glob, a name found in several namespaces is an error that lists
+them.
 
 ## Flags
 
@@ -265,7 +269,8 @@ kubectl klens restarts -n 'app-*'      # every app-* namespace
 kubectl klens reqlim -n 'app-[dp]*'
 ```
 
-A pattern matching no namespace is an error too. Expanding one needs
+A pattern matching no namespace is an error too, as is an unknown node given to
+`on-node`. Expanding one needs
 cluster-wide `list` rights on namespaces; a plain `-n <name>` only needs `get`
 on that namespace.
 
@@ -278,13 +283,14 @@ report **every** container of a pod, not just the app ones, and name the role in
 a `KIND` column:
 
 <details>
-<summary>The three KIND values</summary>
+<summary>The four KIND values</summary>
 
 | KIND | Container |
 | --- | --- |
 | `app` | a regular `spec.containers` entry |
 | `init` | a `spec.initContainers` entry (including native sidecars) |
 | `eph` | an ephemeral debug container (`kubectl debug`) |
+| `pod` | pod-level `spec.resources`, `CONTAINER` is `-` (`reqlim` only) |
 
 </details>
 
@@ -338,8 +344,9 @@ Worst first; a row matching several takes the first one.
 ## Sorting
 
 Most table commands accept `--sort <column>` (e.g. `kubectl klens nodes --sort
-nodepool`). Sorting is ascending, numeric columns by value; `<TAB>` completes
-the valid names per command.
+nodepool`). Sorting is ascending; numbers, quantities (`250m`, `1Gi`) and ages
+(`3h20m`) go by value, with empty cells first. `<TAB>` completes the valid names
+per command.
 
 Defaults that differ: `image-count` and `restarts` sort count-descending,
 `autoscaler` by `LAST-CHANGE` descending, and verdict commands (`pdb`, `hpa`,
@@ -350,7 +357,8 @@ first, so the riskiest rows land nearest the prompt.
 ## Name filter
 
 Positional args narrow a table to the named rows: a name or a glob, several
-allowed. Flags can go before or after them.
+allowed. `*` also matches `/`, and the last path segment is enough
+(`image-count 'nginx*'`). Flags can go before or after them.
 
 ```bash
 kubectl klens pdb delivery-prod-kafka
@@ -374,8 +382,8 @@ kubectl klens reqlim 'api-*' --by-owner
 | `image-count` | `IMAGE` |
 | `autoscaler` | `NODEGROUP` |
 
-`on-node`, `node-ips`, `certs` and `secret` keep their own argument (see
-above); `netpol` takes none and rejects one.
+`on-node`, `node-ips`, `certs` (one argument) and `secret` (two) keep their own
+and reject any extra; `netpol` takes none.
 
 ## Watch
 
@@ -413,8 +421,8 @@ prod   api-7f9c-x2k    Insufficient cpu
 
 | Command | green | yellow | red | gray |
 | --- | --- | --- | --- | --- |
-| `pdb` | `OK` | `AT-FLOOR` | `BLOCKED`/`PERMABLOCK`/`NO-GUARD` | `ORPHAN` |
-| `hpa` | `OK` | `SCALING` | `MAXED`/`NO-METRICS` | `AT-MIN` |
+| `pdb` | `OK` | `AT-FLOOR` | `NOT-OBSERVED`/`BLOCKED`/`PERMABLOCK`/`NO-GUARD` | `ORPHAN` |
+| `hpa` | `OK` | `SCALING` | `MAXED`/`NO-METRICS` | `AT-MIN`/`DISABLED` |
 | `spread` | `SPREAD` | `SPOF-ZONE` | `SPOF-NODE` | `SINGLE`/`MULTI-NODE` |
 | `probes` | `OK` | `NO-LIVENESS` | `NO-READINESS`/`NO-PROBES` | - |
 | `qos` | `GUARANTEED` | `BURSTABLE` | `NO-MEM-FLOOR`/`EVICT-FIRST` | - |
@@ -422,7 +430,7 @@ prod   api-7f9c-x2k    Insufficient cpu
 | `rollouts` | `OK` | `PROGRESSING`/`PAUSED` | `STALLED`/`DOWN`/`NOT-OBSERVED` | `SCALED-ZERO` |
 | `ingress` | `OK` | `NO-TLS` | `NO-SERVICE`/`NO-PORT`/`NO-SECRET` | `RESOURCE` |
 | `terminating` | - | `DELETING` | `STUCK` | `GRACE` |
-| `pvc-unused` | - | `STS-RESERVED`/`SCALED-DOWN` | `ORPHAN`/`LOST` | `UNBOUND` |
+| `pvc-unused` | - | `STS-RESERVED`/`IDLE`/`SCALED-DOWN` | `ORPHAN`/`LOST` | `UNBOUND` |
 | `pvc-resize` | - | `PENDING`/`RESIZING`/`FS-PENDING` | `FAILED`/`INFEASIBLE`/`SC-NO-EXPAND` | - |
 | `pv-orphan` | - | `RECLAIMING`/`UNCLAIMED` | `RETAINED`/`FAILED` | - |
 | `netpol` | `DEFAULT-DENY`/`DENY`/`RESTRICTED` | `ALLOW-ALL`/`PARTIAL` | `OPEN` | `NO-PODS`/`HOST-NETWORK`, `kube-*`/`gke-*`/`gmp-*` rows |

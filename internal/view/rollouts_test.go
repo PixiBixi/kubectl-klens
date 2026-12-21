@@ -203,3 +203,40 @@ func TestRolloutsHidesSystemNamespaces(t *testing.T) {
 		t.Fatalf("-A must hide kube-system and say so:\n%s", out)
 	}
 }
+
+// TestRolloutsVerdictInFlight covers the rollouts whose counts alone look done.
+func TestRolloutsVerdictInFlight(t *testing.T) {
+	surging := deploymentRow(deploy("web", "prod", 3, 3, 3, 3, func(d *appsv1.Deployment) { d.Status.Replicas = 4 }))
+	warming := deploymentRow(deploy("web", "prod", 3, 3, 3, 2, func(d *appsv1.Deployment) { d.Status.Replicas = 3 }))
+	argo := argoRolloutRow(rolloutObj("canary", "prod", "Progressing", 3, 3, 0, 0))
+	argo.updated, argo.available = 3, 3
+
+	sts := func(start, partition, updated, ready int32) rolloutRow {
+		s := &appsv1.StatefulSet{Spec: appsv1.StatefulSetSpec{
+			Replicas: new(int32(5)),
+			Ordinals: &appsv1.StatefulSetOrdinals{Start: start},
+			UpdateStrategy: appsv1.StatefulSetUpdateStrategy{
+				RollingUpdate: &appsv1.RollingUpdateStatefulSetStrategy{Partition: new(partition)},
+			},
+		}}
+		s.Status = appsv1.StatefulSetStatus{UpdatedReplicas: updated, ReadyReplicas: ready, AvailableReplicas: ready}
+		return statefulSetRow(s)
+	}
+	for name, tc := range map[string]struct {
+		row  rolloutRow
+		want string
+	}{
+		"old pods still serving":       {surging, "PROGRESSING"},
+		"ready but not yet available":  {warming, "PROGRESSING"},
+		"argo says progressing":        {argo, "PROGRESSING"},
+		"partition reached":            {sts(0, 3, 2, 5), "PAUSED"},
+		"partition not reached":        {sts(0, 3, 1, 5), "PROGRESSING"},
+		"partition reached, pod down":  {sts(0, 3, 2, 4), "PROGRESSING"},
+		"partition with ordinal start": {sts(10, 13, 2, 5), "PAUSED"},
+		"partition past every ordinal": {sts(0, 9, 0, 5), "PAUSED"},
+	} {
+		if v, _ := rolloutVerdict(&tc.row); v != tc.want {
+			t.Errorf("%s: got %s, want %s", name, v, tc.want)
+		}
+	}
+}

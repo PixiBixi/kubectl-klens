@@ -32,7 +32,7 @@ func Rollouts(ctx context.Context, c kube.Clients, f kube.Flags, args []string, 
 		argo []unstructured.Unstructured
 	)
 	scope := f.Scope()
-	err := kube.Concurrent(append(w.listers(ctx, c, scope), optionalCRD(ctx, c, rolloutGVR, scope, &argo))...)
+	err := kube.Concurrent(ctx, append(w.listers(c, scope), optionalCRD(c, rolloutGVR, scope, &argo))...)
 	if err != nil {
 		return err
 	}
@@ -89,6 +89,7 @@ type rolloutRow struct {
 	desired, ready, updated, available int
 	state                              string // the controller's own word for where it is
 	paused, degraded, observed         bool
+	moving                             bool // still replacing pods, whatever the counts say
 }
 
 // rolloutVerdict classifies rollout progress. The first matching rule wins and
@@ -105,7 +106,7 @@ func rolloutVerdict(r *rolloutRow) (verdict, sev string) {
 		return "NOT-OBSERVED", "bad" // the controller has not acted on the current spec yet: a wedged or missing controller
 	case r.paused:
 		return "PAUSED", "warn" // deliberate, but the rollout will not finish on its own
-	case r.ready < r.desired || r.updated < r.desired:
+	case r.moving || r.ready < r.desired || r.updated < r.desired || r.available < r.desired:
 		return "PROGRESSING", "warn" // mid-rollout: normal for a while, a problem if it stays
 	default:
 		return "OK", "ok"
@@ -126,11 +127,13 @@ func deploymentRow(d *appsv1.Deployment) rolloutRow {
 		// ProgressDeadlineExceeded, the one state that will not resolve itself.
 		degraded: failed,
 		observed: d.Status.ObservedGeneration >= d.Generation,
+		// Surge fills updated, ready and available while old pods still serve.
+		moving: d.Status.Replicas > d.Status.UpdatedReplicas,
 	}
 }
 
 func statefulSetRow(s *appsv1.StatefulSet) rolloutRow {
-	return rolloutRow{
+	r := rolloutRow{
 		ns: s.Namespace, kind: "StatefulSet", name: s.Name,
 		desired:   replicasOrOne(s.Spec.Replicas),
 		ready:     int(s.Status.ReadyReplicas),
@@ -141,6 +144,22 @@ func statefulSetRow(s *appsv1.StatefulSet) rolloutRow {
 		state:    revisionState(s.Status.CurrentRevision, s.Status.UpdateRevision),
 		observed: s.Status.ObservedGeneration >= s.Generation,
 	}
+	// A partition holds the ordinals below it on the old revision: once the
+	// others are updated, the rollout waits for someone to lower it.
+	if n := partition(s); n > 0 && r.updated < r.desired && r.ready >= r.desired && r.available >= r.desired {
+		start := startOrdinal(s)
+		if r.updated >= max(0, start+r.desired-max(n, start)) {
+			r.paused, r.state = true, "Partition="+strconv.Itoa(n)
+		}
+	}
+	return r
+}
+
+func partition(s *appsv1.StatefulSet) int {
+	if ru := s.Spec.UpdateStrategy.RollingUpdate; ru != nil && ru.Partition != nil {
+		return int(*ru.Partition)
+	}
+	return 0
 }
 
 func daemonSetRow(d *appsv1.DaemonSet) rolloutRow {
@@ -172,6 +191,7 @@ func argoRolloutRow(u *unstructured.Unstructured) rolloutRow {
 		state:     argoState(u, phase),
 		paused:    phase == "Paused",
 		degraded:  phase == "Degraded",
+		moving:    phase == "Progressing",
 		// Argo's status.observedGeneration has been both an int and a string
 		// across versions, so it is not compared: the phase already says
 		// whether the controller is acting on the Rollout.

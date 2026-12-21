@@ -33,7 +33,7 @@ func TestPdbVerdict(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			gotV, gotS := pdbVerdict(tc.status)
+			gotV, gotS := pdbVerdict(&policyv1.PodDisruptionBudget{Status: tc.status})
 			if gotV != tc.wantVerdict || gotS != tc.wantSev {
 				t.Fatalf("pdbVerdict(%+v) = (%q,%q), want (%q,%q)", tc.status, gotV, gotS, tc.wantVerdict, tc.wantSev)
 			}
@@ -95,5 +95,16 @@ func TestPdbColor(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Fatalf("missing colored token %q:\n%s", want, out)
 		}
+	}
+}
+
+// TestPdbNotObserved: a status older than the spec proves nothing, even when its
+// numbers look healthy.
+func TestPdbNotObserved(t *testing.T) {
+	p := &policyv1.PodDisruptionBudget{Generation: 2, Status: policyv1.PodDisruptionBudgetStatus{
+		ObservedGeneration: 1, ExpectedPods: 3, DesiredHealthy: 1, CurrentHealthy: 3, DisruptionsAllowed: 2,
+	}}
+	if v, sev := pdbVerdict(p); v != "NOT-OBSERVED" || sev != "bad" {
+		t.Fatalf("got (%q, %q), want (NOT-OBSERVED, bad)", v, sev)
 	}
 }
