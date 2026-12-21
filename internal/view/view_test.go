@@ -2,6 +2,7 @@ package view
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"slices"
 	"strings"
@@ -134,9 +135,9 @@ func TestHideSystem(t *testing.T) {
 }
 
 func TestBothListsReturnsBothResults(t *testing.T) {
-	a, b, err := bothLists(
-		func() ([]int, error) { return []int{1, 2}, nil },
-		func() (string, error) { return "ok", nil },
+	a, b, err := bothLists(t.Context(),
+		func(context.Context) ([]int, error) { return []int{1, 2}, nil },
+		func(context.Context) (string, error) { return "ok", nil },
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -148,18 +149,18 @@ func TestBothListsReturnsBothResults(t *testing.T) {
 
 func TestBothListsPropagatesEitherError(t *testing.T) {
 	boom := errors.New("boom")
-	ok := func() (int, error) { return 1, nil }
-	bad := func() (int, error) { return 0, boom }
+	ok := func(context.Context) (int, error) { return 1, nil }
+	bad := func(context.Context) (int, error) { return 0, boom }
 	for _, tc := range []struct {
 		name string
-		a, b func() (int, error)
+		a, b func(context.Context) (int, error)
 	}{
 		{"first fails", bad, ok},
 		{"second fails", ok, bad},
 		{"both fail", bad, bad},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, _, err := bothLists(tc.a, tc.b); !errors.Is(err, boom) {
+			if _, _, err := bothLists(t.Context(), tc.a, tc.b); !errors.Is(err, boom) {
 				t.Fatalf("err = %v, want %v", err, boom)
 			}
 		})
@@ -171,13 +172,13 @@ func TestBothListsPropagatesEitherError(t *testing.T) {
 // first would block forever waiting for a partner that has not started.
 func TestBothListsRunsConcurrently(t *testing.T) {
 	first, second := make(chan struct{}), make(chan struct{})
-	a := func() (int, error) { close(first); <-second; return 1, nil }
-	b := func() (int, error) { <-first; close(second); return 2, nil }
+	a := func(context.Context) (int, error) { close(first); <-second; return 1, nil }
+	b := func(context.Context) (int, error) { <-first; close(second); return 2, nil }
 
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		if x, y, err := bothLists(a, b); x != 1 || y != 2 || err != nil {
+		if x, y, err := bothLists(t.Context(), a, b); x != 1 || y != 2 || err != nil {
 			t.Errorf("got (%d, %d, %v), want (1, 2, nil)", x, y, err)
 		}
 	}()

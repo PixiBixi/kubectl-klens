@@ -166,3 +166,15 @@ func TestSvcBackendsColor(t *testing.T) {
 		}
 	}
 }
+
+// TestCountEndpointsReadyWins: a pod moving between slices is briefly in both,
+// and the stale not-ready entry must not win on list order.
+func TestCountEndpointsReadyWins(t *testing.T) {
+	stale := sliceFor("web", "prod", discoveryv1.AddressTypeIPv4, false)
+	fresh := sliceFor("web", "prod", discoveryv1.AddressTypeIPv4, true)
+	for _, list := range [][]discoveryv1.EndpointSlice{{*stale, *fresh}, {*fresh, *stale}} {
+		if got := countEndpoints(list)[types.NamespacedName{Namespace: "prod", Name: "web"}]; got != (endpointCount{ready: 1}) {
+			t.Fatalf("got %+v, want one ready endpoint", got)
+		}
+	}
+}

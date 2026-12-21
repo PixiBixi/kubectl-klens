@@ -36,17 +36,18 @@ func Terminating(ctx context.Context, c kube.Clients, f kube.Flags, args []strin
 		nsList []corev1.Namespace
 	)
 	scope := f.Scope()
-	err := kube.Concurrent(
-		func() (err error) {
+	err := kube.Concurrent(ctx,
+		func(ctx context.Context) (err error) {
 			pods, err = kube.ListPods(ctx, c, scope, metav1.ListOptions{})
 			return err
 		},
-		func() (err error) {
-			nodes, err = kube.ListNodes(ctx, c, metav1.ListOptions{})
+		// Both are cluster-scoped: a namespaced role still gets its pods.
+		func(ctx context.Context) (err error) {
+			nodes, err = tolerateForbidden(kube.ListNodes(ctx, c, metav1.ListOptions{}))
 			return err
 		},
-		func() (err error) {
-			nsList, err = kube.ListNamespaces(ctx, c, metav1.ListOptions{})
+		func(ctx context.Context) (err error) {
+			nsList, err = tolerateForbidden(kube.ListNamespaces(ctx, c, metav1.ListOptions{}))
 			return err
 		},
 	)
@@ -115,6 +116,7 @@ func Terminating(ctx context.Context, c kube.Clients, f kube.Flags, args []strin
 		r := &rows[i]
 		t.Row(r.kind, r.ns, r.name, r.stuck, r.blocker, r.finalizers, sevPaint(paint, r.sev)(r.verdict))
 	}
+	t.SortAge("STUCK-FOR")
 	t.FilterBy(f.NameColumns, f.Names)
 	return flushVerdicts(t, f.Sort, "STUCK", "DELETING", "GRACE")
 }

@@ -17,7 +17,8 @@ import (
 // Rollout) instead of the running pods: one row per container per workload,
 // with a REPLICAS column, and far cheaper on a large cluster - see
 // podsForView. Ephemeral containers do not exist in a spec, so they only ever
-// appear without the flag.
+// appear without the flag. A pod that sets resources at pod level gets one more
+// row for them, of kind "pod".
 func Reqlim(ctx context.Context, c kube.Clients, f kube.Flags, args []string, out io.Writer) error {
 	pods, err := podsForView(ctx, c, f)
 	if err != nil {
@@ -42,9 +43,17 @@ func Reqlim(ctx context.Context, c kube.Clients, f kube.Flags, args []string, ou
 			row = appendCPUMem(row, paint, req, lim)
 			t.Row(row...)
 		}
+		if r := p.Spec.Resources; r != nil {
+			row = append(row[:0], p.Namespace, p.Name)
+			row = appendOwnerCells(row, paint, f.ByOwner, p)
+			row = append(row, paint.Muted("-"), kindPod)
+			row = appendCPUMem(row, paint, r.Requests, r.Limits)
+			t.Row(row...)
+		}
 	}
 	t.FilterBy(f.NameColumns, f.Names)
 	hideSystem(t, f)
+	sortCPUMem(t)
 	t.SortBy(podSort(f, f.Sort, "POD"))
 	return t.Flush()
 }

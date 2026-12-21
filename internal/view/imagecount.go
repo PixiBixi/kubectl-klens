@@ -3,7 +3,6 @@ package view
 import (
 	"cmp"
 	"context"
-	"fmt"
 	"io"
 	"slices"
 	"strconv"
@@ -27,10 +26,6 @@ type imageCount struct {
 // understated usage. The --sort column selects the primary order (count desc by
 // default, the others ascending).
 func ImageCount(ctx context.Context, c kube.Clients, f kube.Flags, args []string, out io.Writer) error {
-	compare, err := imageCountCmp(f.Sort)
-	if err != nil {
-		return err
-	}
 	pods, err := kube.ListPods(ctx, c, f.Scope(), metav1.ListOptions{})
 	if err != nil {
 		return err
@@ -46,7 +41,7 @@ func ImageCount(ctx context.Context, c kube.Clients, f kube.Flags, args []string
 	for k, n := range counts {
 		list = append(list, imageCount{k, n})
 	}
-	slices.SortFunc(list, compare)
+	slices.SortFunc(list, imageCountCmp(f.Sort))
 	paint := kube.NewPainter(f)
 	t := kube.NewTable(out, paint, "COUNT", "REGISTRY", "IMAGE", "TAG")
 	for _, e := range list {
@@ -59,7 +54,7 @@ func ImageCount(ctx context.Context, c kube.Clients, f kube.Flags, args []string
 // imageCountCmp returns the comparison for the given --sort column. Empty
 // defaults to "count". Every order falls back to count desc then the remaining
 // columns so output stays deterministic.
-func imageCountCmp(column string) (func(a, b imageCount) int, error) {
+func imageCountCmp(column string) func(a, b imageCount) int {
 	byCount := func(a, b imageCount) int {
 		return cmp.Or(
 			cmp.Compare(b.n, a.n), // count desc
@@ -69,16 +64,14 @@ func imageCountCmp(column string) (func(a, b imageCount) int, error) {
 		)
 	}
 	switch column {
-	case "", "count":
-		return byCount, nil
 	case "registry":
-		return field(func(e imageCount) string { return e.registry }, byCount), nil
+		return field(func(e imageCount) string { return e.registry }, byCount)
 	case "image":
-		return field(func(e imageCount) string { return e.repo }, byCount), nil
+		return field(func(e imageCount) string { return e.repo }, byCount)
 	case "tag":
-		return field(func(e imageCount) string { return e.tag }, byCount), nil
+		return field(func(e imageCount) string { return e.tag }, byCount)
 	default:
-		return nil, fmt.Errorf("invalid --sort %q (want count|registry|image|tag)", column)
+		return byCount
 	}
 }
 

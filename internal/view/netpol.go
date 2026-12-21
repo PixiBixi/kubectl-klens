@@ -43,8 +43,7 @@ var netpolRank = func() func(string) int {
 // on node-agent-heavy clusters they are most of the payload (-68% measured on a
 // 553-pod AKS cluster). The per-pod view still shows them as HOST-NETWORK rows.
 const (
-	npLiveSelector     = "status.phase!=Failed,status.phase!=Succeeded"
-	npEligibleSelector = "spec.hostNetwork=false," + npLiveSelector
+	npEligibleSelector = "spec.hostNetwork=false," + activePodsSelector
 )
 
 // Netpol shows how NetworkPolicies actually cover pods, per direction, instead
@@ -53,15 +52,15 @@ const (
 // to a single namespace it prints one row per pod with the policies selecting it.
 func Netpol(ctx context.Context, c kube.Clients, f kube.Flags, _ []string, out io.Writer) error {
 	_, perPod := f.Scope().One()
-	sel := npLiveSelector
+	sel := activePodsSelector
 	if !perPod {
 		sel = npEligibleSelector
 	}
-	pods, pols, err := bothLists(
-		func() ([]corev1.Pod, error) {
+	pods, pols, err := bothLists(ctx,
+		func(ctx context.Context) ([]corev1.Pod, error) {
 			return kube.ListPods(ctx, c, f.Scope(), metav1.ListOptions{FieldSelector: sel})
 		},
-		func() ([]networkingv1.NetworkPolicy, error) {
+		func(ctx context.Context) ([]networkingv1.NetworkPolicy, error) {
 			return kube.ListNetworkPolicies(ctx, c, f.Scope(), metav1.ListOptions{})
 		},
 	)
@@ -78,9 +77,17 @@ func Netpol(ctx context.Context, c kube.Clients, f kube.Flags, _ []string, out i
 	}
 	paint := kube.NewPainter(f)
 	if perPod {
-		return netpolPods(pods, byNs, paint, f.Sort, out)
+		return netpolPods(pods, byNs, paint, netpolSort(f.Sort, "pod"), out)
 	}
-	return netpolNamespaces(pods, byNs, paint, f.Sort, out)
+	return netpolNamespaces(pods, byNs, paint, netpolSort(f.Sort, "pods"), out)
+}
+
+// netpolSort maps "pod" and "pods" onto whichever column the current shape has.
+func netpolSort(sort, column string) string {
+	if sort == "pod" || sort == "pods" {
+		return column
+	}
+	return sort
 }
 
 // npPolicy is a NetworkPolicy reduced to what coverage needs: its selector and,
@@ -186,13 +193,7 @@ func npEgress(p *npPolicy) *npRules  { return p.egress }
 // npEligible reports whether NetworkPolicy can apply to the pod: finished pods
 // hold no traffic and hostNetwork pods share the node's network namespace.
 func npEligible(p *corev1.Pod) bool {
-	return !p.Spec.HostNetwork && p.Status.Phase != corev1.PodSucceeded && p.Status.Phase != corev1.PodFailed
-}
-
-// npSystemNamespace flags platform namespaces whose rows are muted rather than
-// hidden: they are almost always OPEN and would otherwise bury workload rows.
-func npSystemNamespace(ns string) bool {
-	return strings.HasPrefix(ns, "kube-") || strings.HasPrefix(ns, "gke-") || strings.HasPrefix(ns, "gmp-")
+	return !p.Spec.HostNetwork && !finished(p)
 }
 
 // npCell colors a verdict the same way in both direction columns: one word, one
@@ -277,12 +278,12 @@ func netpolNamespaces(pods []corev1.Pod, byNs map[string][]npPolicy, paint kube.
 		names = append(names, ns)
 	}
 	slices.SortFunc(names, func(a, b string) int {
-		return cmp.Or(-cmp.Compare(boolInt(npSystemNamespace(a)), boolInt(npSystemNamespace(b))), cmp.Compare(a, b))
+		return cmp.Or(-cmp.Compare(boolInt(isSystemNamespace(a)), boolInt(isSystemNamespace(b))), cmp.Compare(a, b))
 	})
 
 	t := kube.NewTable(out, paint, "NS", "POLICIES", "PODS", "INGRESS", "EGRESS")
 	for _, ns := range names {
-		r, sys := rows[ns], npSystemNamespace(ns)
+		r, sys := rows[ns], isSystemNamespace(ns)
 		t.Row(ns, strconv.Itoa(len(byNs[ns])), strconv.Itoa(r.in.pods),
 			npCell(paint, r.in.verdict(), sys), npCell(paint, r.eg.verdict(), sys))
 	}
@@ -294,10 +295,10 @@ func netpolPods(pods []corev1.Pod, byNs map[string][]npPolicy, paint kube.Painte
 	t := kube.NewTable(out, paint, "NS", "POD", "INGRESS", "EGRESS", "POLICIES")
 	for i := range pods {
 		p := &pods[i]
-		if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
+		if finished(p) {
 			continue
 		}
-		sys := npSystemNamespace(p.Namespace)
+		sys := isSystemNamespace(p.Namespace)
 		if p.Spec.HostNetwork {
 			t.Row(p.Namespace, p.Name, paint.Muted(npHostNetwork), paint.Muted(npHostNetwork), paint.Muted("-"))
 			continue

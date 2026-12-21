@@ -150,3 +150,22 @@ func TestProbesColor(t *testing.T) {
 		}
 	}
 }
+
+// TestProbesIncludesSidecars: a native sidecar runs as long as the app does, a
+// plain init container does not.
+func TestProbesIncludesSidecars(t *testing.T) {
+	c := fake.NewClientset(&corev1.Pod{Namespace: "app", Name: "web", Spec: corev1.PodSpec{
+		InitContainers: []corev1.Container{
+			{Name: "migrate"},
+			{Name: "proxy", RestartPolicy: new(corev1.ContainerRestartPolicyAlways)},
+		},
+		Containers: []corev1.Container{{Name: "main"}},
+	}})
+	var buf bytes.Buffer
+	if err := Probes(context.Background(), clients(c), kube.Flags{}, nil, &buf); err != nil {
+		t.Fatal(err)
+	}
+	if out := buf.String(); !strings.Contains(out, "proxy") || strings.Contains(out, "migrate") {
+		t.Fatalf("want the sidecar and not the init container:\n%s", out)
+	}
+}

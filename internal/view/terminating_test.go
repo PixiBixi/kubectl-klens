@@ -9,7 +9,9 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/PixiBixi/kubectl-klens/internal/kube"
 )
@@ -167,5 +169,21 @@ func TestTerminatingDeadlineModel(t *testing.T) {
 		if !strings.HasSuffix(strings.TrimSpace(got[name]), verdict) {
 			t.Errorf("%s: want verdict %s, got %q", name, verdict, got[name])
 		}
+	}
+}
+
+// TestTerminatingWithNamespacedRole: nodes and namespaces are cluster-scoped, so
+// a namespaced role is refused both and still gets its pods.
+func TestTerminatingWithNamespacedRole(t *testing.T) {
+	c := fake.NewClientset(deletingPod("stuck", "prod", "n1", time.Hour, nil))
+	for _, r := range []string{"nodes", "namespaces"} {
+		c.PrependReactor("list", r, func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, apiForbidden() })
+	}
+	var buf bytes.Buffer
+	if err := Terminating(context.Background(), clients(c), kube.Flags{Namespace: "prod"}, nil, &buf); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "STUCK") {
+		t.Fatalf("want the stuck pod:\n%s", buf.String())
 	}
 }

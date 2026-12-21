@@ -14,6 +14,7 @@ import (
 	"github.com/manifoldco/promptui"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/util/duration"
 	"k8s.io/client-go/kubernetes"
 
@@ -37,7 +38,7 @@ func Secret(ctx context.Context, c kube.Clients, f kube.Flags, args []string, ou
 	// Resolve the secret (named, listed or picked), then the key.
 	switch {
 	case len(args) >= 2 || len(args) == 1 && args[0] != "":
-		s, err = getSecret(ctx, c, f.NamespaceScope(), args[0])
+		s, err = findSecret(ctx, c, f.Scope(), args[0])
 	case !kube.IsTTY(out):
 		return listSecrets(ctx, c, f, out)
 	default:
@@ -59,8 +60,31 @@ func Secret(ctx context.Context, c kube.Clients, f kube.Flags, args []string, ou
 	return emitValue(out, paint, s, key)
 }
 
-func getSecret(ctx context.Context, c kubernetes.Interface, ns, name string) (*corev1.Secret, error) {
-	return c.CoreV1().Secrets(ns).Get(ctx, name, metav1.GetOptions{})
+// findSecret resolves a secret by name. Past a single namespace the name can
+// match several, which is an error: printing one at random would be worse.
+func findSecret(ctx context.Context, c kubernetes.Interface, scope kube.Scope, name string) (*corev1.Secret, error) {
+	if ns, ok := scope.One(); ok {
+		return kube.GetSecret(ctx, c, ns, name)
+	}
+	found, err := kube.ListSecrets(ctx, c, scope, metav1.ListOptions{
+		FieldSelector: fields.OneTermEqualSelector("metadata.name", name).String(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	found = slices.DeleteFunc(found, func(s corev1.Secret) bool { return s.Name != name })
+	switch len(found) {
+	case 0:
+		return nil, fmt.Errorf("secret %q not found in the namespaces in scope", name)
+	case 1:
+		return &found[0], nil
+	}
+	namespaces := make([]string, len(found))
+	for i := range found {
+		namespaces[i] = found[i].Namespace
+	}
+	slices.Sort(namespaces)
+	return nil, fmt.Errorf("secret %q exists in several namespaces, pick one with -n: %s", name, strings.Join(namespaces, ", "))
 }
 
 func listSecrets(ctx context.Context, c kubernetes.Interface, f kube.Flags, out io.Writer) error {
@@ -87,14 +111,15 @@ func emitKeys(out io.Writer, paint kube.Painter, s *corev1.Secret) error {
 }
 
 func emitValue(out io.Writer, paint kube.Painter, s *corev1.Secret, key string) error {
-	if key == "all" {
+	v, ok := s.Data[key]
+	if key == "all" && !ok {
 		t := kube.NewTable(out, paint, "KEY", "VALUE")
+		t.Multiline()
 		for _, k := range sortedKeys(s.Data) {
 			t.Row(k, string(s.Data[k]))
 		}
 		return t.Flush()
 	}
-	v, ok := s.Data[key]
 	if !ok {
 		return fmt.Errorf("key %q not found in secret %q", key, s.Name)
 	}
@@ -131,7 +156,7 @@ func pickSecret(ctx context.Context, c kube.Clients, f kube.Flags) (*corev1.Secr
 	if err != nil {
 		return nil, err
 	}
-	return getSecret(ctx, c, list[idx].Namespace, list[idx].Name)
+	return kube.GetSecret(ctx, c, list[idx].Namespace, list[idx].Name)
 }
 
 func pickKey(s *corev1.Secret) (string, error) {
@@ -142,7 +167,10 @@ func pickKey(s *corev1.Secret) (string, error) {
 	if len(keys) == 1 {
 		return keys[0], nil
 	}
-	items := append([]string{"all"}, keys...)
+	items := keys
+	if _, taken := s.Data["all"]; !taken {
+		items = append([]string{"all"}, keys...)
+	}
 	_, choice, err := (&promptui.Select{
 		Label:    fmt.Sprintf("Key in %q", s.Name),
 		Items:    items,

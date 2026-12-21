@@ -34,12 +34,12 @@ func PvcResize(ctx context.Context, c kube.Clients, f kube.Flags, args []string,
 		classes []storagev1.StorageClass
 	)
 	scope := f.Scope()
-	err := kube.Concurrent(
-		func() (err error) {
+	err := kube.Concurrent(ctx,
+		func(ctx context.Context) (err error) {
 			pvcs, err = kube.ListPersistentVolumeClaims(ctx, c, scope, metav1.ListOptions{})
 			return err
 		},
-		func() error {
+		func(ctx context.Context) error {
 			// StorageClasses are cluster-scoped, so a namespace-scoped token cannot
 			// list them. Degrade to an unknown expansion policy instead of failing
 			// the whole view over a lookup that only sharpens one verdict.
@@ -70,9 +70,6 @@ func PvcResize(ctx context.Context, c kube.Clients, f kube.Flags, args []string,
 	t := kube.NewTable(out, paint, "NS", "PVC", "CAPACITY", "REQUESTED", "CLASS", "POD", "VERDICT")
 	// The pod list is only needed for the POD column, and the usual answer here
 	// is an empty table - so pay for it only once there is a row to fill in.
-	// Listing every pod on a 6500-pod cluster is ~86 MiB and ~3s (see the
-	// measurement in kube/client.go), which is not a price to pay for output
-	// that turns out to be a header line.
 	if len(list) == 0 {
 		return t.Flush()
 	}
@@ -80,7 +77,7 @@ func PvcResize(ctx context.Context, c kube.Clients, f kube.Flags, args []string,
 	for i := range list {
 		inNamespace[list[i].pvc.Namespace] = true
 	}
-	pods, err := podsForClaims(ctx, c, scope, inNamespace)
+	pods, err := kube.ListPods(ctx, c, narrowScope(scope, inNamespace), metav1.ListOptions{})
 	if err != nil {
 		return err
 	}
@@ -100,31 +97,20 @@ func PvcResize(ctx context.Context, c kube.Clients, f kube.Flags, args []string,
 			sevPaint(paint, e.sev)(e.verdict),
 		)
 	}
+	t.SortQuantity("CAPACITY", "REQUESTED")
 	t.FilterBy(f.NameColumns, f.Names)
 	return flushVerdicts(t, f.Sort,
 		"SC-NO-EXPAND", "INFEASIBLE", "FAILED", "FS-PENDING", "RESIZING", "PENDING",
 	)
 }
 
-// podsForClaims lists pods only where the rows are. The rows are the few claims
-// mid-resize, normally in one or two namespaces out of hundreds, so filling a
-// handful of POD cells does not justify the cluster-wide pod list (~86 MiB and
-// ~3s on a 6500-pod cluster, per the measurement in kube/client.go).
-//
-// The fan-out itself, and the cap past which it stops paying, live in
-// kube.listScoped: this only decides which namespaces are worth asking for.
-func podsForClaims(ctx context.Context, c kube.Clients, scope kube.Scope, namespaces map[string]bool) ([]corev1.Pod, error) {
-	if !scope.All() {
-		return kube.ListPods(ctx, c, scope, metav1.ListOptions{})
-	}
+// narrowScope reduces scope to the namespaces that hold the rows. Past the
+// fan-out cap the original scope is the cheaper list.
+func narrowScope(scope kube.Scope, namespaces map[string]bool) kube.Scope {
 	if len(namespaces) > kube.MaxNamespaceFanout {
-		// Past the cap the fan-out becomes one cluster-wide List filtered against
-		// a set holding nearly every namespace: the filter pass costs a sweep of
-		// the pod list and drops almost nothing. Ask for the cluster-wide list
-		// directly instead.
-		return kube.ListPods(ctx, c, kube.Scope{}, metav1.ListOptions{})
+		return scope
 	}
-	return kube.ListPods(ctx, c, kube.NamespaceSet(slices.Sorted(maps.Keys(namespaces))...), metav1.ListOptions{})
+	return kube.NamespaceSet(slices.Sorted(maps.Keys(namespaces))...)
 }
 
 // resizeVerdict grades a claim's resize state, returning "" for one that has

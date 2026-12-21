@@ -11,9 +11,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -49,20 +51,25 @@ func Certs(ctx context.Context, c kube.Clients, f kube.Flags, args []string, out
 		certs   []unstructured.Unstructured
 	)
 	scope := f.Scope()
-	err := kube.Concurrent(
-		func() (err error) {
+	err := kube.Concurrent(ctx,
+		func(ctx context.Context) (err error) {
 			secrets, err = kube.ListSecrets(ctx, c, scope, metav1.ListOptions{FieldSelector: tlsSecretSelector})
 			return err
 		},
 		// Without cert-manager the secrets alone still say when each
 		// certificate stops working.
-		optionalCRD(ctx, c, certificateGVR, scope, &certs),
+		optionalCRD(c, certificateGVR, scope, &certs),
 	)
 	if err != nil {
 		return err
 	}
 	paint := kube.NewPainter(f)
 	states := certManagerStates(certs)
+	other, err := untypedCertSecrets(ctx, c, states, secrets, args)
+	if err != nil {
+		return err
+	}
+	secrets = append(secrets, other...)
 
 	type entry struct {
 		ns, name, names, issuer string
@@ -124,6 +131,7 @@ func Certs(ctx context.Context, c kube.Clients, f kube.Flags, args []string, out
 		if len(args) > 0 && st.secret != args[0] {
 			continue
 		}
+		shown[ns+"/"+st.secret] = true // two Certificates can name one secret
 		list = append(list, entry{
 			ns: ns, name: st.secret,
 			names:   paint.Muted(noSecretCell(st.reason)),
@@ -155,6 +163,42 @@ func Certs(ctx context.Context, c kube.Clients, f kube.Flags, args []string, out
 	t.SortRank("IN", daysRank)
 	hideSystem(t, f)
 	return flushVerdicts(t, f.Sort, certVerdictsWorstFirst...)
+}
+
+// untypedCertSecrets fetches the secrets a Certificate names that the TLS list
+// did not return: cert-manager keeps the type of a pre-existing secret, so an
+// Opaque one can be serving. One Get each: never list the other secrets.
+func untypedCertSecrets(ctx context.Context, c kube.Clients, states map[string]certManagerState, listed []corev1.Secret, args []string) ([]corev1.Secret, error) {
+	have := make(map[string]bool, len(listed))
+	for i := range listed {
+		have[listed[i].Namespace+"/"+listed[i].Name] = true
+	}
+	var (
+		mu    sync.Mutex
+		found []corev1.Secret
+		gets  []func(context.Context) error
+	)
+	for key, st := range states {
+		if have[key] || len(args) > 0 && st.secret != args[0] {
+			continue
+		}
+		ns, name, _ := strings.Cut(key, "/")
+		gets = append(gets, func(ctx context.Context) error {
+			s, err := kube.GetSecret(ctx, c, ns, name)
+			if apierrors.IsNotFound(err) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			found = append(found, *s)
+			return nil
+		})
+	}
+	err := kube.Concurrent(ctx, gets...)
+	return found, err
 }
 
 // Thresholds for the expiry verdict. cert-manager renews at a third of the

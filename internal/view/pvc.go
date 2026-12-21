@@ -20,12 +20,12 @@ func Pvc(ctx context.Context, c kube.Clients, f kube.Flags, args []string, out i
 		pvcs []corev1.PersistentVolumeClaim
 	)
 	scope := f.Scope()
-	err := kube.Concurrent(
-		func() (err error) {
+	err := kube.Concurrent(ctx,
+		func(ctx context.Context) (err error) {
 			pods, err = kube.ListPods(ctx, c, scope, metav1.ListOptions{})
 			return err
 		},
-		func() (err error) {
+		func(ctx context.Context) (err error) {
 			pvcs, err = kube.ListPersistentVolumeClaims(ctx, c, scope, metav1.ListOptions{})
 			return err
 		},
@@ -50,6 +50,7 @@ func Pvc(ctx context.Context, c kube.Clients, f kube.Flags, args []string, out i
 		t.Row(p.Namespace, p.Name, p.Spec.NodeName, claim.Name, class, capacity)
 	}
 	t.FilterBy(f.NameColumns, f.Names)
+	t.SortQuantity("CAPACITY")
 	t.SortBy(f.Sort)
 	return t.Flush()
 }

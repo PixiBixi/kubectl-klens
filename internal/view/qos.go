@@ -3,6 +3,7 @@ package view
 import (
 	"context"
 	"io"
+	"iter"
 	"maps"
 	"slices"
 
@@ -62,6 +63,7 @@ func Qos(ctx context.Context, c kube.Clients, f kube.Flags, args []string, out i
 	}
 	t.FilterBy(f.NameColumns, f.Names)
 	hideSystem(t, f)
+	sortCPUMem(t)
 	return flushVerdicts(t, podSort(f, f.Sort, "POD"), "EVICT-FIRST", "NO-MEM-FLOOR", "BURSTABLE", "GUARANTEED")
 }
 
@@ -91,23 +93,22 @@ func qosClass(p *corev1.Pod) corev1.PodQOSClass {
 		return p.Status.QOSClass
 	}
 	guaranteed, anySet := true, false
-	for _, containers := range [][]corev1.Container{p.Spec.InitContainers, p.Spec.Containers} {
-		for i := range containers {
-			r := containers[i].Resources
-			for _, name := range cpuMem {
-				rq, hasReq := r.Requests[name]
-				lq, hasLim := r.Limits[name]
-				if !hasReq && hasLim {
-					rq, hasReq = lq, true // requests default to limits at Pod creation
-				}
-				anySet = anySet || hasReq || hasLim
-				// Guaranteed demands both set and equal on both resources. A
-				// limit-only container qualifies on a real cluster because the
-				// defaulter copies the limit into the request, which is exactly
-				// the case this fallback cannot see - hence preferring status.
-				if !hasReq || !hasLim || rq.Cmp(lq) != 0 {
-					guaranteed = false
-				}
+	add := func(r *corev1.ResourceRequirements) {
+		for _, name := range cpuMem {
+			rq, hasReq := r.Requests[name]
+			lq, hasLim := r.Limits[name]
+			anySet = anySet || hasReq || hasLim
+			if !hasReq || !hasLim || rq.Cmp(lq) != 0 {
+				guaranteed = false
+			}
+		}
+	}
+	if r := p.Spec.Resources; r != nil && len(r.Requests)+len(r.Limits) > 0 {
+		add(r) // pod-level resources alone decide the class
+	} else {
+		for _, containers := range [][]corev1.Container{p.Spec.InitContainers, p.Spec.Containers} {
+			for i := range containers {
+				add(&containers[i].Resources)
 			}
 		}
 	}
@@ -121,30 +122,50 @@ func qosClass(p *corev1.Pod) corev1.PodQOSClass {
 	}
 }
 
-// podResources totals what the pod reserves in steady state: app containers plus
-// native sidecars (init containers with restartPolicy Always), which are the
-// ones still running once the pod is up. Plain init containers are left out;
-// they can spike higher but only before any app container starts.
-func podResources(p *corev1.Pod) (req, lim corev1.ResourceList) {
-	req, lim = corev1.ResourceList{}, corev1.ResourceList{}
-	add := func(c *corev1.Container) {
-		// Requests default to limits at Pod creation; templates keep them unset.
-		r := maps.Clone(c.Resources.Limits)
-		if r == nil {
-			r = corev1.ResourceList{}
+// steadyContainers yields the containers running once the pod is up: the app
+// containers and native sidecars. A plain init container is done by then.
+func steadyContainers(spec *corev1.PodSpec) iter.Seq[*corev1.Container] {
+	return func(yield func(*corev1.Container) bool) {
+		for i := range spec.InitContainers {
+			if c := &spec.InitContainers[i]; isSidecar(c) && !yield(c) {
+				return
+			}
 		}
-		maps.Copy(r, c.Resources.Requests)
-		addQuantities(req, r)
+		for i := range spec.Containers {
+			if !yield(&spec.Containers[i]) {
+				return
+			}
+		}
+	}
+}
+
+// steadyRequests totals the requests of a pod's steady-state containers.
+func steadyRequests(spec *corev1.PodSpec) corev1.ResourceList {
+	req := corev1.ResourceList{}
+	for c := range steadyContainers(spec) {
+		addQuantities(req, c.Resources.Requests)
+	}
+	return req
+}
+
+// podResources totals what the pod reserves in steady state. One container
+// without a limit leaves the pod unbounded, so that limit is absent rather than
+// the sum of the others. Pod-level resources override both.
+func podResources(p *corev1.Pod) (req, lim corev1.ResourceList) {
+	req, lim = steadyRequests(&p.Spec), corev1.ResourceList{}
+	for c := range steadyContainers(&p.Spec) {
 		addQuantities(lim, c.Resources.Limits)
 	}
-	for i := range p.Spec.Containers {
-		add(&p.Spec.Containers[i])
-	}
-	for i := range p.Spec.InitContainers {
-		ic := &p.Spec.InitContainers[i]
-		if ic.RestartPolicy != nil && *ic.RestartPolicy == corev1.ContainerRestartPolicyAlways {
-			add(ic)
+	for c := range steadyContainers(&p.Spec) {
+		for _, name := range cpuMem {
+			if _, ok := c.Resources.Limits[name]; !ok {
+				delete(lim, name)
+			}
 		}
+	}
+	if r := p.Spec.Resources; r != nil {
+		maps.Copy(req, r.Requests)
+		maps.Copy(lim, r.Limits)
 	}
 	return req, lim
 }

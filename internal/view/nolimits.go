@@ -15,8 +15,8 @@ import (
 // surprises. --by-owner reads the workload specs instead of the running pods;
 // see Reqlim's doc comment.
 func NoLimits(ctx context.Context, c kube.Clients, f kube.Flags, args []string, out io.Writer) error {
-	return reportMissing(ctx, c, f, out, func(ctr *corev1.Container) corev1.ResourceList {
-		return ctr.Resources.Limits
+	return reportMissing(ctx, c, f, out, func(r *corev1.ResourceRequirements) corev1.ResourceList {
+		return r.Limits
 	})
 }
 
@@ -25,7 +25,7 @@ func NoLimits(ctx context.Context, c kube.Clients, f kube.Flags, args []string, 
 // containers are checked too: LimitRange and ResourceQuota admission apply to
 // them as well, so an unbounded init container is a real gap, not a detail.
 // kube-system is skipped only when listing across all namespaces.
-func reportMissing(ctx context.Context, c kube.Clients, f kube.Flags, out io.Writer, pick func(*corev1.Container) corev1.ResourceList) error {
+func reportMissing(ctx context.Context, c kube.Clients, f kube.Flags, out io.Writer, pick func(*corev1.ResourceRequirements) corev1.ResourceList) error {
 	pods, err := podsForView(ctx, c, f)
 	if err != nil {
 		return err
@@ -39,11 +39,15 @@ func reportMissing(ctx context.Context, c kube.Clients, f kube.Flags, out io.Wri
 	row := make([]string, 0, 6)
 	for i := range pods {
 		p := &pods[i]
+		var shared corev1.ResourceList
+		if p.Spec.Resources != nil {
+			shared = pick(p.Spec.Resources) // set at pod level: covers every container
+		}
 		for _, pc := range podContainers(p) {
 			if pc.Kind == kindEph {
 				continue // ephemeral containers cannot carry resources
 			}
-			if m := missingResources(pick(pc.Spec)); m != "" {
+			if m := missingResources(pick(&pc.Spec.Resources), shared); m != "" {
 				row = append(row[:0], p.Namespace, p.Name)
 				row = appendOwnerCells(row, paint, f.ByOwner, p)
 				row = append(row, pc.Spec.Name, pc.Kind, paint.Warn(m))
@@ -57,11 +61,15 @@ func reportMissing(ctx context.Context, c kube.Clients, f kube.Flags, out io.Wri
 	return t.Flush()
 }
 
-// missingResources returns which of cpu/memory are absent from rl as a
-// comma-joined string, or "" when both are present.
-func missingResources(rl corev1.ResourceList) string {
-	_, cpu := rl[corev1.ResourceCPU]
-	_, mem := rl[corev1.ResourceMemory]
+// missingResources returns which of cpu/memory are absent from both lists as a
+// comma-joined string, or "" when neither is.
+func missingResources(own, shared corev1.ResourceList) string {
+	has := func(name corev1.ResourceName) bool {
+		_, inOwn := own[name]
+		_, inShared := shared[name]
+		return inOwn || inShared
+	}
+	cpu, mem := has(corev1.ResourceCPU), has(corev1.ResourceMemory)
 	switch {
 	case !cpu && !mem:
 		return "cpu,memory"

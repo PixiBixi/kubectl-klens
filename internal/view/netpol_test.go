@@ -144,7 +144,7 @@ func TestNetpolPods(t *testing.T) {
 		t.Fatal(err)
 	}
 	// hostNetwork pods stay in the per-pod listing; only finished ones are dropped.
-	assertFieldSelector(t, c, "pods", npLiveSelector)
+	assertFieldSelector(t, c, "pods", activePodsSelector)
 	out := buf.String()
 	if strings.Contains(out, "finished") {
 		t.Fatalf("finished pod must not be listed:\n%s", out)

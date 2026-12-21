@@ -22,6 +22,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/PixiBixi/kubectl-klens/internal/kube"
 )
@@ -540,4 +541,30 @@ func rowFor(t *testing.T, out, name string) string {
 	}
 	t.Fatalf("no row for %q:\n%s", name, out)
 	return ""
+}
+
+// TestCertsReadsUntypedSecret: cert-manager keeps the type of a secret that was
+// there first, so an Opaque one is read, not reported MISSING.
+func TestCertsReadsUntypedSecret(t *testing.T) {
+	opaque := tlsSecret("prod", "legacy-tls", mintCert(t, certOpts{cn: "a.eqtv.io", notAfter: time.Now().Add(90 * 24 * time.Hour)}))
+	opaque.Type = corev1.SecretTypeOpaque
+	typed := fake.NewClientset(opaque)
+	typed.PrependReactor("list", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, &corev1.SecretList{}, nil // the type selector leaves it out
+	})
+	c := certManagerClients(typed,
+		certificateObj("prod", "legacy", "legacy-tls", "True", "Ready"),
+		certificateObj("prod", "gone-a", "gone-tls", "False", "DoesNotExist"),
+		certificateObj("prod", "gone-b", "gone-tls", "False", "DoesNotExist"),
+	)
+	var buf bytes.Buffer
+	if err := Certs(context.Background(), c, kube.Flags{}, nil, &buf); err != nil {
+		t.Fatal(err)
+	}
+	if row := rowFor(t, buf.String(), "legacy-tls"); !strings.HasSuffix(strings.TrimSpace(row), "OK") {
+		t.Errorf("want the Opaque secret read, got %q", row)
+	}
+	if n := strings.Count(buf.String(), "gone-tls"); n != 1 {
+		t.Errorf("want one MISSING row for a secret two Certificates name, got %d:\n%s", n, buf.String())
+	}
 }

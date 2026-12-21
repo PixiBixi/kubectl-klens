@@ -42,12 +42,12 @@ func Ingress(ctx context.Context, c kube.Clients, f kube.Flags, args []string, o
 	// users are least likely to be allowed to read - not a list to issue for a
 	// table that is already known to be empty.
 	if len(ings) > 0 {
-		err = kube.Concurrent(
-			func() (err error) {
+		err = kube.Concurrent(ctx,
+			func(ctx context.Context) (err error) {
 				svcs, err = kube.ListServices(ctx, c, scope, metav1.ListOptions{})
 				return err
 			},
-			func() error {
+			func(ctx context.Context) error {
 				list, err := kube.ListSecretMeta(ctx, c, scope, metav1.ListOptions{})
 				if apierrors.IsForbidden(err) {
 					secretsKnown = false

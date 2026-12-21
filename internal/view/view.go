@@ -8,6 +8,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/duration"
@@ -49,6 +50,7 @@ func renderNodes(out io.Writer, f kube.Flags, nodes []corev1.Node, headers []str
 		t.Row(row(paint, &nodes[i])...)
 	}
 	t.FilterBy(f.NameColumns, f.Names)
+	t.SortQuantity("CPU_CAP", "CPU_ALLOC", "MEM_CAP", "MEM_ALLOC")
 	t.SortBy(f.Sort)
 	return t.Flush()
 }
@@ -63,6 +65,7 @@ const (
 	kindApp  = "app"
 	kindInit = "init"
 	kindEph  = "eph"
+	kindPod  = "pod" // resources set on the pod itself, shared by its containers
 )
 
 // podContainer pairs a container spec with its role in the pod.
@@ -122,16 +125,36 @@ func podContainerStatuses(p *corev1.Pod) []podContainerStatus {
 	return out
 }
 
-// bothLists runs two independent list calls concurrently and returns the first
-// error if either fails. The two are separate apiserver round trips with no
-// dependency between them, so running them in sequence just adds the smaller
-// one's latency to the total.
-func bothLists[A, B any](listA func() (A, error), listB func() (B, error)) (a A, b B, err error) {
-	err = kube.Concurrent(
-		func() (err error) { a, err = listA(); return err },
-		func() (err error) { b, err = listB(); return err },
+// bothLists runs two independent list calls through kube.Concurrent.
+func bothLists[A, B any](ctx context.Context, listA func(context.Context) (A, error), listB func(context.Context) (B, error)) (a A, b B, err error) {
+	err = kube.Concurrent(ctx,
+		func(ctx context.Context) (err error) { a, err = listA(ctx); return err },
+		func(ctx context.Context) (err error) { b, err = listB(ctx); return err },
 	)
 	return a, b, err
+}
+
+// tolerateForbidden turns a list RBAC refuses into an empty one, for a
+// cluster-scoped lookup that only refines the rows: a namespaced role must still
+// get the rest of the table.
+func tolerateForbidden[T any](list []T, err error) ([]T, error) {
+	if apierrors.IsForbidden(err) {
+		return nil, nil
+	}
+	return list, err
+}
+
+// activePodsSelector drops finished pods server side; finished is the client
+// side check for stores that ignore it.
+const activePodsSelector = "status.phase!=Failed,status.phase!=Succeeded"
+
+func finished(p *corev1.Pod) bool {
+	return p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed
+}
+
+// isSidecar reports a native sidecar: an init container that keeps running.
+func isSidecar(init *corev1.Container) bool {
+	return init.RestartPolicy != nil && *init.RestartPolicy == corev1.ContainerRestartPolicyAlways
 }
 
 // hideSystem drops system-namespace rows from a cluster-wide listing so platform
@@ -176,6 +199,9 @@ func appendCPUMem(row []string, paint kube.Painter, a, b corev1.ResourceList) []
 	)
 }
 
+// sortCPUMem orders the four columns appendCPUMem fills by quantity.
+func sortCPUMem(t *kube.Table) { t.SortQuantity("REQ_CPU", "LIM_CPU", "REQ_MEM", "LIM_MEM") }
+
 // objKey is an object's namespaced name, for map keys: a struct key costs no
 // allocation where "ns/name" concatenates one per lookup.
 func objKey(m *metav1.ObjectMeta) types.NamespacedName {
@@ -184,16 +210,24 @@ func objKey(m *metav1.ObjectMeta) types.NamespacedName {
 
 // claimRefs yields every PVC a pod mounts, as its namespaced claim name, along
 // with the pod. Pods being deleted count: their volumes stay attached until
-// they are gone.
+// they are gone. A generic ephemeral volume is a claim named "<pod>-<volume>".
 func claimRefs(pods []corev1.Pod) iter.Seq2[types.NamespacedName, *corev1.Pod] {
 	return func(yield func(types.NamespacedName, *corev1.Pod) bool) {
 		for i := range pods {
 			p := &pods[i]
 			for j := range p.Spec.Volumes {
-				if pvc := p.Spec.Volumes[j].PersistentVolumeClaim; pvc != nil {
-					if !yield(types.NamespacedName{Namespace: p.Namespace, Name: pvc.ClaimName}, p) {
-						return
-					}
+				v := &p.Spec.Volumes[j]
+				var claim string
+				switch {
+				case v.PersistentVolumeClaim != nil:
+					claim = v.PersistentVolumeClaim.ClaimName
+				case v.Ephemeral != nil:
+					claim = p.Name + "-" + v.Name
+				default:
+					continue
+				}
+				if !yield(types.NamespacedName{Namespace: p.Namespace, Name: claim}, p) {
+					return
 				}
 			}
 		}

@@ -88,15 +88,6 @@ func TestImageCountSortByTag(t *testing.T) {
 	}
 }
 
-func TestImageCountInvalidSort(t *testing.T) {
-	c := fake.NewClientset(podImg("a", "nginx:1"))
-	var buf bytes.Buffer
-	err := ImageCount(context.Background(), clients(c), kube.Flags{Sort: "bogus"}, nil, &buf)
-	if err == nil || !strings.Contains(err.Error(), "invalid --sort") {
-		t.Fatalf("want invalid --sort error, got %v", err)
-	}
-}
-
 func TestParseImageRef(t *testing.T) {
 	cases := []struct {
 		ref, registry, repo, tag string

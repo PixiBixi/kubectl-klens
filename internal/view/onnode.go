@@ -3,8 +3,10 @@ package view
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 
@@ -22,6 +24,13 @@ func OnNode(ctx context.Context, c kube.Clients, f kube.Flags, args []string, ou
 	})
 	if err != nil {
 		return err
+	}
+	// An empty node and a typo look the same. Only a definite not-found is an
+	// error: a namespaced role cannot read nodes at all.
+	if len(pods) == 0 {
+		if _, err := c.CoreV1().Nodes().Get(ctx, node, metav1.GetOptions{}); apierrors.IsNotFound(err) {
+			return fmt.Errorf("node %q not found", node)
+		}
 	}
 	paint := kube.NewPainter(f)
 	t := kube.NewTable(out, paint, "NS", "POD", "STATUS", "NODE")

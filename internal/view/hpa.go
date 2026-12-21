@@ -58,7 +58,7 @@ func Hpa(ctx context.Context, c kube.Clients, f kube.Flags, args []string, out i
 		)
 	}
 	t.FilterBy(f.NameColumns, f.Names)
-	return flushVerdicts(t, f.Sort, "NO-METRICS", "MAXED", "SCALING", "AT-MIN", "OK")
+	return flushVerdicts(t, f.Sort, "NO-METRICS", "MAXED", "SCALING", "AT-MIN", "DISABLED", "OK")
 }
 
 // hpaTargets renders the current/target value of every metric the HPA drives
@@ -187,8 +187,10 @@ func hpaMetricValues(current *autoscalingv2.MetricValueStatus, target autoscalin
 // wins; the rules are total, so a verdict is always returned. sev is one of
 // ok/warn/bad/muted.
 func hpaVerdict(spec autoscalingv2.HorizontalPodAutoscalerSpec, st autoscalingv2.HorizontalPodAutoscalerStatus) (verdict, sev string) {
-	switch {
-	case hpaConditionFalse(st.Conditions, autoscalingv2.ScalingActive):
+	switch reason, off := hpaInactive(st.Conditions); {
+	case off && reason == hpaScalingDisabled:
+		return "DISABLED", "muted" // the target sits at 0 replicas: the HPA stands down by design
+	case off:
 		return "NO-METRICS", "bad" // can't read metrics: flying blind
 	case st.CurrentReplicas >= spec.MaxReplicas:
 		return "MAXED", "bad" // pinned at the ceiling: no headroom up
@@ -209,13 +211,16 @@ func hpaMinReplicas(spec autoscalingv2.HorizontalPodAutoscalerSpec) int32 {
 	return 1
 }
 
-// hpaConditionFalse reports whether the named condition is present with a False
-// status.
-func hpaConditionFalse(conds []autoscalingv2.HorizontalPodAutoscalerCondition, t autoscalingv2.HorizontalPodAutoscalerConditionType) bool {
-	for _, c := range conds {
-		if c.Type == t {
-			return c.Status == corev1.ConditionFalse
+// hpaScalingDisabled is the reason the HPA controller gives for a target scaled
+// to zero.
+const hpaScalingDisabled = "ScalingDisabled"
+
+// hpaInactive reports whether ScalingActive is False, and why.
+func hpaInactive(conds []autoscalingv2.HorizontalPodAutoscalerCondition) (reason string, off bool) {
+	for i := range conds {
+		if conds[i].Type == autoscalingv2.ScalingActive {
+			return conds[i].Reason, conds[i].Status == corev1.ConditionFalse
 		}
 	}
-	return false
+	return "", false
 }
