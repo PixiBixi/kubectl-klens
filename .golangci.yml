@@ -66,6 +66,12 @@ linters:
       - path: _test\.go
         linters:
           - gosec
+      # Deprecated volume types stay in the API and in live clusters: dropping them
+      # would report the credentials they reference as unused.
+      - path: internal/view/unusedconfig\.go
+        linters:
+          - staticcheck
+        text: SA1019
 
 issues:
   # Show every finding. The defaults (max-issues-per-linter 50, max-same-issues 3)
