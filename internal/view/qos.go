@@ -183,7 +183,7 @@ func addQuantities(dst, src corev1.ResourceList) {
 			dst[name] = cur
 			continue
 		}
-		dst[name] = q.DeepCopy()
+		dst[name] = q
 	}
 }
 
