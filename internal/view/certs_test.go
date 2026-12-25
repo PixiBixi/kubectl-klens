@@ -9,9 +9,11 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"io"
 	"math/big"
 	"net"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -38,7 +40,7 @@ type certOpts struct {
 	issuerO  string
 }
 
-func mintCert(t *testing.T, o certOpts) []byte {
+func mintCert(t testing.TB, o certOpts) []byte {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -566,5 +568,23 @@ func TestCertsReadsUntypedSecret(t *testing.T) {
 	}
 	if n := strings.Count(buf.String(), "gone-tls"); n != 1 {
 		t.Errorf("want one MISSING row for a secret two Certificates name, got %d:\n%s", n, buf.String())
+	}
+}
+
+// BenchmarkCerts is 400 TLS secrets signed by a CA, each owned by a Certificate.
+func BenchmarkCerts(b *testing.B) {
+	pemBytes := mintCert(b, certOpts{cn: "a.example.com", dns: []string{"a.example.com"}, issuerCN: "YR1", issuerO: "Let's Encrypt"})
+	secrets, certs := make([]runtime.Object, 0, 400), make([]runtime.Object, 0, 400)
+	for i := range 400 {
+		ns, name := "namespace-"+strconv.Itoa(i%40), "cert-"+strconv.Itoa(i)
+		secrets = append(secrets, tlsSecret(ns, name, pemBytes))
+		certs = append(certs, certificateObj(ns, name, name, "True", "Ready"))
+	}
+	c := certManagerClients(fake.NewClientset(secrets...), certs...)
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := Certs(context.Background(), c, kube.Flags{}, nil, io.Discard); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

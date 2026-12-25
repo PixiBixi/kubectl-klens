@@ -1,6 +1,7 @@
 package view
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/x509"
@@ -19,6 +20,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 
 	"golang.org/x/net/publicsuffix"
 
@@ -64,7 +66,12 @@ func Certs(ctx context.Context, c kube.Clients, f kube.Flags, args []string, out
 		return err
 	}
 	paint := kube.NewPainter(f)
-	states := certManagerStates(certs)
+	now := time.Now()
+	certStates := make([]certManagerState, len(certs))
+	for i := range certs {
+		certStates[i] = certState(&certs[i])
+	}
+	states := statesBySecret(certStates)
 	other, err := untypedCertSecrets(ctx, c, states, secrets, args)
 	if err != nil {
 		return err
@@ -77,13 +84,13 @@ func Certs(ctx context.Context, c kube.Clients, f kube.Flags, args []string, out
 		verdict                 string
 	}
 	list := make([]entry, 0, len(secrets))
-	shown := make(map[string]bool, len(secrets))
+	shown := make(map[types.NamespacedName]bool, len(secrets))
 	for i := range secrets {
 		s := &secrets[i]
 		if len(args) > 0 && s.Name != args[0] {
 			continue
 		}
-		shown[s.Namespace+"/"+s.Name] = true
+		shown[objKey(&s.ObjectMeta)] = true
 		chain, err := parseCertChain(s.Data[corev1.TLSCertKey])
 		if err != nil || len(chain) == 0 {
 			// A secret typed as TLS whose tls.crt is missing or unparseable is
@@ -98,11 +105,11 @@ func Certs(ctx context.Context, c kube.Clients, f kube.Flags, args []string, out
 		}
 		leaf := chain[0]
 		expiry := earliestExpiry(chain)
-		verdict := certVerdict(expiry, time.Now())
+		verdict := certVerdict(expiry, now)
 		// Reading the secret alone is what made this view mislead: cert-manager
 		// can have been failing to reissue for days while the secret still
 		// holds a certificate valid for months, and the row read OK.
-		if st, ok := states[s.Namespace+"/"+s.Name]; ok && !st.ready {
+		if st, ok := states[objKey(&s.ObjectMeta)]; ok && !st.ready {
 			verdict = worstCertVerdict(verdict, "NOT-READY")
 		}
 		names := certNames(leaf)
@@ -122,18 +129,16 @@ func Certs(ctx context.Context, c kube.Clients, f kube.Flags, args []string, out
 	// A Certificate whose secret does not exist at all is the loudest case and
 	// the one a secret-only sweep cannot show: nothing is being served, so the
 	// ingress is answering with its controller's default certificate.
-	for i := range certs {
-		st := certState(&certs[i])
-		ns := certs[i].GetNamespace()
-		if st.secret == "" || shown[ns+"/"+st.secret] {
+	for _, st := range certStates {
+		if st.secret.Name == "" || shown[st.secret] {
 			continue
 		}
-		if len(args) > 0 && st.secret != args[0] {
+		if len(args) > 0 && st.secret.Name != args[0] {
 			continue
 		}
-		shown[ns+"/"+st.secret] = true // two Certificates can name one secret
+		shown[st.secret] = true // two Certificates can name one secret
 		list = append(list, entry{
-			ns: ns, name: st.secret,
+			ns: st.secret.Namespace, name: st.secret.Name,
 			names:   paint.Muted(noSecretCell(st.reason)),
 			issuer:  paint.Muted("-"),
 			verdict: "MISSING",
@@ -153,7 +158,7 @@ func Certs(ctx context.Context, c kube.Clients, f kube.Flags, args []string, out
 		t.Row(
 			e.ns, e.name, e.names, e.issuer,
 			notAfterCell(paint, e.expiry),
-			remainingCell(paint, e.expiry, sev),
+			remainingCell(paint, e.expiry, now, sev),
 			sevPaint(paint, sev)(e.verdict),
 		)
 	}
@@ -168,23 +173,22 @@ func Certs(ctx context.Context, c kube.Clients, f kube.Flags, args []string, out
 // untypedCertSecrets fetches the secrets a Certificate names that the TLS list
 // did not return: cert-manager keeps the type of a pre-existing secret, so an
 // Opaque one can be serving. One Get each: never list the other secrets.
-func untypedCertSecrets(ctx context.Context, c kube.Clients, states map[string]certManagerState, listed []corev1.Secret, args []string) ([]corev1.Secret, error) {
-	have := make(map[string]bool, len(listed))
+func untypedCertSecrets(ctx context.Context, c kube.Clients, states map[types.NamespacedName]certManagerState, listed []corev1.Secret, args []string) ([]corev1.Secret, error) {
+	have := make(map[types.NamespacedName]bool, len(listed))
 	for i := range listed {
-		have[listed[i].Namespace+"/"+listed[i].Name] = true
+		have[objKey(&listed[i].ObjectMeta)] = true
 	}
 	var (
 		mu    sync.Mutex
 		found []corev1.Secret
 		gets  []func(context.Context) error
 	)
-	for key, st := range states {
-		if have[key] || len(args) > 0 && st.secret != args[0] {
+	for key := range states {
+		if have[key] || len(args) > 0 && key.Name != args[0] {
 			continue
 		}
-		ns, name, _ := strings.Cut(key, "/")
 		gets = append(gets, func(ctx context.Context) error {
-			s, err := kube.GetSecret(ctx, c, ns, name)
+			s, err := kube.GetSecret(ctx, c, key.Namespace, key.Name)
 			if apierrors.IsNotFound(err) {
 				return nil
 			}
@@ -259,26 +263,24 @@ func certVerdict(expiry, now time.Time) string {
 // owns: which secret that is, whether it currently holds what the spec asks
 // for, and cert-manager's own word for why not.
 type certManagerState struct {
-	secret string
+	secret types.NamespacedName // Name is "" when the spec names none
 	ready  bool
 	reason string
 }
 
-// certManagerStates indexes the Certificates by the secret they own. Two
+// statesBySecret indexes the Certificates by the secret they own. Two
 // Certificates pointing at one secret is a misconfiguration rather than a
 // pattern, but the failing one is the one worth reporting, so it wins.
-func certManagerStates(objs []unstructured.Unstructured) map[string]certManagerState {
-	states := make(map[string]certManagerState, len(objs))
-	for i := range objs {
-		st := certState(&objs[i])
-		if st.secret == "" {
+func statesBySecret(certStates []certManagerState) map[types.NamespacedName]certManagerState {
+	states := make(map[types.NamespacedName]certManagerState, len(certStates))
+	for _, st := range certStates {
+		if st.secret.Name == "" {
 			continue
 		}
-		key := objs[i].GetNamespace() + "/" + st.secret
-		if prev, ok := states[key]; ok && !prev.ready {
+		if prev, ok := states[st.secret]; ok && !prev.ready {
 			continue
 		}
-		states[key] = st
+		states[st.secret] = st
 	}
 	return states
 }
@@ -288,8 +290,8 @@ func certManagerStates(objs []unstructured.Unstructured) map[string]certManagerS
 // conditions at all, which is exactly the state a stuck one sits in, so a
 // missing condition reads as not ready rather than as ready.
 func certState(u *unstructured.Unstructured) certManagerState {
-	st := certManagerState{}
-	st.secret, _, _ = unstructured.NestedString(u.Object, "spec", "secretName")
+	st := certManagerState{secret: types.NamespacedName{Namespace: u.GetNamespace()}}
+	st.secret.Name, _, _ = unstructured.NestedString(u.Object, "spec", "secretName")
 	conds, _, _ := unstructured.NestedSlice(u.Object, "status", "conditions")
 	for _, raw := range conds {
 		cond, ok := raw.(map[string]any)
@@ -436,7 +438,7 @@ func isClusterInternal(name string) bool {
 // while an ingress controller's self-signed default is only ever served to a
 // client that matched no other name.
 func issuerOf(leaf *x509.Certificate) string {
-	if leaf.Issuer.String() == leaf.Subject.String() {
+	if bytes.Equal(leaf.RawIssuer, leaf.RawSubject) {
 		return "self-signed"
 	}
 	// Organization before common name: a public CA puts something readable
@@ -473,10 +475,10 @@ func notAfterCell(paint kube.Painter, t time.Time) string {
 
 // remainingCell prints whole days left, negative once past. Days rather than a
 // duration because that is the unit a renewal window is discussed in.
-func remainingCell(paint kube.Painter, t time.Time, sev string) string {
+func remainingCell(paint kube.Painter, t, now time.Time, sev string) string {
 	if t.IsZero() {
 		return paint.Muted("-")
 	}
-	days := int(time.Until(t).Hours() / 24)
+	days := int(t.Sub(now).Hours() / 24)
 	return sevPaint(paint, sev)(strconv.Itoa(days) + "d")
 }

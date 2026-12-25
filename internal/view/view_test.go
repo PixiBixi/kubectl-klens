@@ -46,6 +46,14 @@ func TestNodeStatus(t *testing.T) {
 	}
 }
 
+// podContainers and podContainerStatuses collect the iterators so the ordering
+// tests can index them.
+func podContainers(p *corev1.Pod) []podContainer { return slices.Collect(eachContainer(&p.Spec)) }
+
+func podContainerStatuses(p *corev1.Pod) []podContainerStatus {
+	return slices.Collect(eachContainerStatus(p))
+}
+
 func TestPodContainersOrderAndKinds(t *testing.T) {
 	p := &corev1.Pod{Spec: corev1.PodSpec{
 		InitContainers: []corev1.Container{{Name: "migrate"}, {Name: "wait-db"}},

@@ -35,7 +35,7 @@ func Reqlim(ctx context.Context, c kube.Clients, f kube.Flags, args []string, ou
 	row := make([]string, 0, 9)
 	for i := range pods {
 		p := &pods[i]
-		for _, pc := range podContainers(p) {
+		for pc := range eachContainer(&p.Spec) {
 			req, lim := pc.Spec.Resources.Requests, pc.Spec.Resources.Limits
 			row = append(row[:0], p.Namespace, p.Name)
 			row = appendOwnerCells(row, paint, f.ByOwner, p)

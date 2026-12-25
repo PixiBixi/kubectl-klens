@@ -32,7 +32,7 @@ func ImageCount(ctx context.Context, c kube.Clients, f kube.Flags, args []string
 	}
 	counts := map[imageKey]int{}
 	for i := range pods {
-		for _, pc := range podContainers(&pods[i]) {
+		for pc := range eachContainer(&pods[i].Spec) {
 			registry, repo, tag := parseImageRef(pc.Spec.Image)
 			counts[imageKey{registry, repo, tag}]++
 		}

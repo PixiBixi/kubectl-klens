@@ -74,31 +74,34 @@ type podContainer struct {
 	Kind string
 }
 
-// podContainers enumerates a pod's containers in startup order - init, then
-// app, then ephemeral (debug) - tagged with their kind. The returned pointers
-// alias p, so they stay valid only as long as p does.
+// eachContainer yields a spec's containers in startup order - init, then app,
+// then ephemeral (debug) - tagged with their kind, without allocating a slice
+// per pod. The yielded pointers alias spec.
 //
 // A synthetic pod standing in for a workload template (see podsForView) has no
 // ephemeral containers - those are attached to a running pod, never declared in
 // a workload's spec - so this reads the same for a real pod and a template
 // without needing a second version.
-func podContainers(p *corev1.Pod) []podContainer { return specContainers(&p.Spec) }
-
-// specContainers is podContainers for a bare spec, e.g. a workload template.
-func specContainers(spec *corev1.PodSpec) []podContainer {
-	out := make([]podContainer, 0, len(spec.InitContainers)+len(spec.Containers)+len(spec.EphemeralContainers))
-	for i := range spec.InitContainers {
-		out = append(out, podContainer{&spec.InitContainers[i], kindInit})
+func eachContainer(spec *corev1.PodSpec) iter.Seq[podContainer] {
+	return func(yield func(podContainer) bool) {
+		for i := range spec.InitContainers {
+			if !yield(podContainer{&spec.InitContainers[i], kindInit}) {
+				return
+			}
+		}
+		for i := range spec.Containers {
+			if !yield(podContainer{&spec.Containers[i], kindApp}) {
+				return
+			}
+		}
+		for i := range spec.EphemeralContainers {
+			// EphemeralContainerCommon is field-for-field identical to Container by
+			// API contract, precisely so it can be treated as one.
+			if !yield(podContainer{(*corev1.Container)(&spec.EphemeralContainers[i].EphemeralContainerCommon), kindEph}) {
+				return
+			}
+		}
 	}
-	for i := range spec.Containers {
-		out = append(out, podContainer{&spec.Containers[i], kindApp})
-	}
-	for i := range spec.EphemeralContainers {
-		// EphemeralContainerCommon is field-for-field identical to Container by
-		// API contract, precisely so it can be treated as one.
-		out = append(out, podContainer{(*corev1.Container)(&spec.EphemeralContainers[i].EphemeralContainerCommon), kindEph})
-	}
-	return out
 }
 
 // podContainerStatus pairs a container status with its role in the pod.
@@ -107,22 +110,28 @@ type podContainerStatus struct {
 	Kind   string
 }
 
-// podContainerStatuses enumerates a pod's container statuses in startup order,
-// tagged with their kind, so runtime state (restarts, crash reasons) is reported
-// for init and ephemeral containers too. The returned pointers alias p.
-func podContainerStatuses(p *corev1.Pod) []podContainerStatus {
-	st := &p.Status
-	out := make([]podContainerStatus, 0, len(st.InitContainerStatuses)+len(st.ContainerStatuses)+len(st.EphemeralContainerStatuses))
-	for i := range st.InitContainerStatuses {
-		out = append(out, podContainerStatus{&st.InitContainerStatuses[i], kindInit})
+// eachContainerStatus yields a pod's container statuses in startup order, tagged
+// with their kind, so runtime state (restarts, crash reasons) is reported for
+// init and ephemeral containers too. The yielded pointers alias p.
+func eachContainerStatus(p *corev1.Pod) iter.Seq[podContainerStatus] {
+	return func(yield func(podContainerStatus) bool) {
+		st := &p.Status
+		for i := range st.InitContainerStatuses {
+			if !yield(podContainerStatus{&st.InitContainerStatuses[i], kindInit}) {
+				return
+			}
+		}
+		for i := range st.ContainerStatuses {
+			if !yield(podContainerStatus{&st.ContainerStatuses[i], kindApp}) {
+				return
+			}
+		}
+		for i := range st.EphemeralContainerStatuses {
+			if !yield(podContainerStatus{&st.EphemeralContainerStatuses[i], kindEph}) {
+				return
+			}
+		}
 	}
-	for i := range st.ContainerStatuses {
-		out = append(out, podContainerStatus{&st.ContainerStatuses[i], kindApp})
-	}
-	for i := range st.EphemeralContainerStatuses {
-		out = append(out, podContainerStatus{&st.EphemeralContainerStatuses[i], kindEph})
-	}
-	return out
 }
 
 // bothLists runs two independent list calls through kube.Concurrent.

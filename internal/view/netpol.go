@@ -161,34 +161,47 @@ func allowsAnyPeer(peers []networkingv1.NetworkPolicyPeer, ports int) bool {
 	return false
 }
 
-// podCoverage classifies one pod in one direction and names the policies
-// selecting it for that direction.
-func podCoverage(pols []npPolicy, podLabels labels.Set, rules func(*npPolicy) *npRules) (verdict string, names []string) {
-	allDeny, allowAll := true, false
-	for i := range pols {
-		p := &pols[i]
-		r := rules(p)
-		if r == nil || !p.sel.Matches(podLabels) {
-			continue
-		}
-		names = append(names, p.name)
-		allDeny = allDeny && r.deny
-		allowAll = allowAll || r.allowAll
+// npCoverage accumulates the rules selecting one pod in one direction.
+type npCoverage struct{ selected, filtered, allowAll bool }
+
+func (c *npCoverage) add(r *npRules) {
+	if r == nil {
+		return
 	}
+	c.selected = true
+	c.filtered = c.filtered || !r.deny
+	c.allowAll = c.allowAll || r.allowAll
+}
+
+func (c npCoverage) verdict() string {
 	switch {
-	case len(names) == 0:
-		return npOpen, nil
-	case allowAll:
-		return npAllowAll, names
-	case allDeny:
-		return npDeny, names
+	case !c.selected:
+		return npOpen
+	case c.allowAll:
+		return npAllowAll
+	case !c.filtered:
+		return npDeny
 	default:
-		return npRestricted, names
+		return npRestricted
 	}
 }
 
-func npIngress(p *npPolicy) *npRules { return p.ingress }
-func npEgress(p *npPolicy) *npRules  { return p.egress }
+// podCoverage classifies one pod in both directions, so each selector is
+// matched once, and appends to names the policies selecting it. Callers pass
+// the same buffer for every pod to keep the loop free of allocations.
+func podCoverage(pols []npPolicy, podLabels labels.Set, names []string) (ingress, egress string, _ []string) {
+	var in, eg npCoverage
+	for i := range pols {
+		p := &pols[i]
+		if p.ingress == nil && p.egress == nil || !p.sel.Matches(podLabels) {
+			continue
+		}
+		names = append(names, p.name)
+		in.add(p.ingress)
+		eg.add(p.egress)
+	}
+	return in.verdict(), eg.verdict(), names
+}
 
 // npEligible reports whether NetworkPolicy can apply to the pod: finished pods
 // hold no traffic and hostNetwork pods share the node's network namespace.
@@ -255,6 +268,7 @@ func netpolNamespaces(pods []corev1.Pod, byNs map[string][]npPolicy, paint kube.
 	for ns := range byNs {
 		rows[ns] = &row{}
 	}
+	var selecting []string
 	for i := range pods {
 		p := &pods[i]
 		r := rows[p.Namespace]
@@ -265,9 +279,8 @@ func netpolNamespaces(pods []corev1.Pod, byNs map[string][]npPolicy, paint kube.
 		if !npEligible(p) {
 			continue
 		}
-		set := labels.Set(p.Labels)
-		in, _ := podCoverage(byNs[p.Namespace], set, npIngress)
-		eg, _ := podCoverage(byNs[p.Namespace], set, npEgress)
+		var in, eg string
+		in, eg, selecting = podCoverage(byNs[p.Namespace], p.Labels, selecting[:0])
 		r.in.add(in)
 		r.eg.add(eg)
 	}
@@ -293,6 +306,7 @@ func netpolNamespaces(pods []corev1.Pod, byNs map[string][]npPolicy, paint kube.
 func netpolPods(pods []corev1.Pod, byNs map[string][]npPolicy, paint kube.Painter, sort string, out io.Writer) error {
 	slices.SortFunc(pods, func(a, b corev1.Pod) int { return cmp.Compare(a.Name, b.Name) })
 	t := kube.NewTable(out, paint, "NS", "POD", "INGRESS", "EGRESS", "POLICIES")
+	var selecting []string
 	for i := range pods {
 		p := &pods[i]
 		if finished(p) {
@@ -303,11 +317,11 @@ func netpolPods(pods []corev1.Pod, byNs map[string][]npPolicy, paint kube.Painte
 			t.Row(p.Namespace, p.Name, paint.Muted(npHostNetwork), paint.Muted(npHostNetwork), paint.Muted("-"))
 			continue
 		}
-		set := labels.Set(p.Labels)
-		in, inNames := podCoverage(byNs[p.Namespace], set, npIngress)
-		eg, egNames := podCoverage(byNs[p.Namespace], set, npEgress)
+		var in, eg string
+		in, eg, selecting = podCoverage(byNs[p.Namespace], p.Labels, selecting[:0])
+		slices.Sort(selecting)
 		t.Row(p.Namespace, p.Name, npCell(paint, in, sys), npCell(paint, eg, sys),
-			orMutedDash(paint, strings.Join(mergeNames(inNames, egNames), ",")))
+			orMutedDash(paint, strings.Join(selecting, ",")))
 	}
 	return flushNetpol(t, sort)
 }
@@ -317,13 +331,6 @@ func flushNetpol(t *kube.Table, sort string) error {
 	t.SortRank("EGRESS", netpolRank)
 	t.SortBy(orDefault(sort, "ingress"))
 	return t.Flush()
-}
-
-// mergeNames returns the sorted union of two policy name lists.
-func mergeNames(a, b []string) []string {
-	out := slices.Concat(a, b)
-	slices.Sort(out)
-	return slices.Compact(out)
 }
 
 func boolInt(b bool) int {

@@ -3,12 +3,14 @@ package view
 import (
 	"bytes"
 	"context"
+	"strconv"
 	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/PixiBixi/kubectl-klens/internal/kube"
@@ -194,4 +196,33 @@ func TestNetpolColor(t *testing.T) {
 	if strings.Contains(out, "\x1b[33mOPEN") {
 		t.Fatalf("OPEN must share one color across INGRESS and EGRESS:\n%q", out)
 	}
+}
+
+// benchNetpolObjects gives each of the 40 namespaces a default-deny on both
+// directions and four app policies, one of which selects any given pod.
+func benchNetpolObjects() []runtime.Object {
+	both := []networkingv1.PolicyType{networkingv1.PolicyTypeIngress, networkingv1.PolicyTypeEgress}
+	objs := benchObjects(benchPods, 0)
+	for i, o := range objs {
+		if p, ok := o.(*corev1.Pod); ok {
+			p.Labels = map[string]string{"app": "app-" + strconv.Itoa(i/40%4)}
+		}
+	}
+	for i := range 40 {
+		ns := "namespace-" + strconv.Itoa(i)
+		objs = append(objs, npPolicyObj(ns, "default-deny", nil, networkingv1.NetworkPolicySpec{PolicyTypes: both}))
+		for j := range 4 {
+			app := "app-" + strconv.Itoa(j)
+			objs = append(objs, npPolicyObj(ns, app, map[string]string{"app": app}, networkingv1.NetworkPolicySpec{
+				PolicyTypes: both, Ingress: []networkingv1.NetworkPolicyIngressRule{{}},
+			}))
+		}
+	}
+	return objs
+}
+
+func BenchmarkNetpolNamespaces(b *testing.B) { benchView(b, Netpol, benchNetpolObjects()) }
+
+func BenchmarkNetpolPods(b *testing.B) {
+	benchViewFlags(b, Netpol, benchNetpolObjects(), kube.Flags{Namespaces: []string{"namespace-0"}})
 }

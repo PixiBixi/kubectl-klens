@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"iter"
 	"slices"
 	"strconv"
 	"strings"
@@ -85,7 +86,7 @@ func pendingReason(p *corev1.Pod) (reason, detail string) {
 	}
 	// Init first: while one is stuck, every app container reads PodInitializing,
 	// which hides the init container's own reason.
-	for _, cs := range podContainerStatuses(p) {
+	for cs := range eachContainerStatus(p) {
 		if w := cs.Status.State.Waiting; w != nil && w.Reason != "" {
 			switch w.Reason {
 			case "ImagePullBackOff", "ErrImagePull", "InvalidImageName":
@@ -101,7 +102,7 @@ func pendingReason(p *corev1.Pod) (reason, detail string) {
 // containerImage returns the configured image for the named container.
 // Container names are unique across init, app and ephemeral containers.
 func containerImage(p *corev1.Pod, name string) string {
-	for _, pc := range podContainers(p) {
+	for pc := range eachContainer(&p.Spec) {
 		if pc.Spec.Name == name {
 			return pc.Spec.Image
 		}
@@ -109,24 +110,34 @@ func containerImage(p *corev1.Pod, name string) string {
 	return ""
 }
 
+// schedulerClauses yields each rejection clause of a scheduler message as its
+// leading node count (-1 if none) and its phrase, and nothing when the message
+// has no "available: " list.
+func schedulerClauses(msg string) iter.Seq2[int, string] {
+	return func(yield func(int, string) bool) {
+		_, after, ok := strings.Cut(msg, "available: ")
+		if !ok {
+			return
+		}
+		tail, _, _ := strings.Cut(after, ". ") // drop the trailing "preemption: ..." sentence
+		tail = strings.TrimRight(tail, ".")
+		for clause := range strings.SplitSeq(tail, ", ") {
+			count, phrase := splitLeadingCount(strings.TrimSpace(clause))
+			phrase, _, _ = strings.Cut(phrase, " {") // strip the " {key: value}" blob
+			if !yield(count, strings.TrimSpace(phrase)) {
+				return
+			}
+		}
+	}
+}
+
 // schedulerCause condenses a verbose scheduler message into one clause, e.g.
 // "Insufficient cpu (3 nodes)". It picks the clause with the largest node count
 // and falls back to the trimmed raw message when the format is unrecognized, so
 // the result is never empty.
 func schedulerCause(msg string) string {
-	const marker = "available: "
-	_, after, ok := strings.Cut(msg, marker)
-	if !ok {
-		return trimSentence(msg)
-	}
-	tail, _, _ := strings.Cut(after, ". ") // drop the trailing "preemption: ..." sentence
-	tail = strings.TrimRight(tail, ".")
-
 	bestPhrase, bestCount := "", -1
-	for clause := range strings.SplitSeq(tail, ", ") {
-		count, phrase := splitLeadingCount(strings.TrimSpace(clause))
-		phrase, _, _ = strings.Cut(phrase, " {") // strip the " {key: value}" blob
-		phrase = strings.TrimSpace(phrase)
+	for count, phrase := range schedulerClauses(msg) {
 		if count > bestCount {
 			bestCount, bestPhrase = count, phrase
 		}
@@ -163,18 +174,8 @@ func pinnedNode(p *corev1.Pod) string {
 // fails node affinity by construction, so that clause is noise and dropped;
 // the rest all describe the target node. Returns "" when nothing is left.
 func pinnedCause(msg string) string {
-	_, after, ok := strings.Cut(msg, "available: ")
-	if !ok {
-		return ""
-	}
-	tail, _, _ := strings.Cut(after, ". ")
-	tail = strings.TrimRight(tail, ".")
-
 	var causes []string
-	for clause := range strings.SplitSeq(tail, ", ") {
-		_, phrase := splitLeadingCount(strings.TrimSpace(clause))
-		phrase, _, _ = strings.Cut(phrase, " {")
-		phrase = strings.TrimSpace(phrase)
+	for _, phrase := range schedulerClauses(msg) {
 		if phrase == "" || strings.Contains(phrase, "NodeAffinity") || strings.Contains(phrase, "node affinity") {
 			continue
 		}

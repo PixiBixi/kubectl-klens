@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -348,4 +349,24 @@ func TestUnusedConfigIndirectReferences(t *testing.T) {
 	if strings.Count(out, "\n") != 1 || !strings.Contains(out, "leftover") {
 		t.Fatalf("want the leftover alone:\n%s", out)
 	}
+}
+
+// BenchmarkUnusedConfig is 6500 pods in replicas of the same templates, each
+// citing its config by env and arg, over 2000 ConfigMaps and Secrets.
+func BenchmarkUnusedConfig(b *testing.B) {
+	objs := benchObjects(benchPods, 0)
+	for i, o := range objs {
+		p, ok := o.(*corev1.Pod)
+		if !ok {
+			continue
+		}
+		name, c := "config-"+strconv.Itoa(i%200), &p.Spec.Containers[0]
+		c.Args = []string{"--configmap=" + name, "--log-level=info", "--listen-address=0.0.0.0:8080", "--cache-dir=/var/cache/app"}
+		c.EnvFrom = []corev1.EnvFromSource{{SecretRef: &corev1.SecretEnvSource{Name: name}}}
+	}
+	for i := range 1000 {
+		ns, name := "namespace-"+strconv.Itoa(i%40), "config-"+strconv.Itoa(i)
+		objs = append(objs, cmWith(name, ns, nil), secretWith(name, ns, corev1.SecretTypeOpaque, nil))
+	}
+	benchView(b, UnusedConfig, objs)
 }

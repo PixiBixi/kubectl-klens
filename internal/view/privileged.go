@@ -27,7 +27,7 @@ func Privileged(ctx context.Context, c kube.Clients, f kube.Flags, args []string
 	for i := range pods {
 		p := &pods[i]
 		podFlags := podSecurityFlags(p)
-		for _, pc := range podContainers(p) {
+		for pc := range eachContainer(&p.Spec) {
 			flags := containerSecurityFlags(pc.Spec, p)
 			flags = append(flags, podFlags...)
 			if !hasHardFinding(flags) {

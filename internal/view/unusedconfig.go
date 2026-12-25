@@ -13,6 +13,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/PixiBixi/kubectl-klens/internal/kube"
 )
@@ -63,7 +64,17 @@ func UnusedConfig(ctx context.Context, c kube.Clients, f kube.Flags, args []stri
 		return err
 	}
 
-	used := newRefSet()
+	used := newRefSet(len(cms), len(secrets))
+	for i := range cms {
+		if !platformConfigMap(&cms[i]) {
+			used[refConfigMap][objKey(&cms[i].ObjectMeta)] = false
+		}
+	}
+	for i := range secrets {
+		if !platformSecret(&secrets[i]) {
+			used[refSecret][objKey(&secrets[i].ObjectMeta)] = false
+		}
+	}
 	for i := range pods {
 		used.addPodSpec(pods[i].Namespace, &pods[i].Spec)
 	}
@@ -90,7 +101,7 @@ func UnusedConfig(ctx context.Context, c kube.Clients, f kube.Flags, args []stri
 	var list []entry
 	for i := range cms {
 		cm := &cms[i]
-		if platformConfigMap(cm) || used.has(refConfigMap, cm.Namespace, cm.Name) {
+		if platformConfigMap(cm) || used[refConfigMap][objKey(&cm.ObjectMeta)] {
 			continue
 		}
 		list = append(list, entry{
@@ -101,7 +112,7 @@ func UnusedConfig(ctx context.Context, c kube.Clients, f kube.Flags, args []stri
 	}
 	for i := range secrets {
 		s := &secrets[i]
-		if platformSecret(s) || used.has(refSecret, s.Namespace, s.Name) {
+		if platformSecret(s) || used[refSecret][objKey(&s.ObjectMeta)] {
 			continue
 		}
 		list = append(list, entry{
@@ -144,33 +155,38 @@ const helmReleaseType = "helm.sh/release.v1"
 var gatewayGVR = schema.GroupVersionResource{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "gateways"}
 
 // refKind distinguishes the two namespaces of names a reference can land in.
-type refKind string
+type refKind int
 
 const (
-	refConfigMap refKind = "cm"
-	refSecret    refKind = "secret"
+	refConfigMap refKind = iota
+	refSecret
+	refKinds
 )
 
-// refSet collects every ConfigMap and Secret name something in the cluster
-// points at, keyed by kind and namespace. args holds the names cited in a
-// container's args or command, which cannot be attributed to a kind.
-type refSet struct {
-	seen map[string]bool
-	args map[string]bool
-}
+// refSet holds the candidate ConfigMaps and Secrets, per kind, and whether
+// something points at them. Seed it before adding references: only candidates
+// are stored, so the many references and arg tokens that match none cost nothing.
+type refSet [refKinds]map[types.NamespacedName]bool
 
-func newRefSet() refSet {
-	return refSet{seen: map[string]bool{}, args: map[string]bool{}}
-}
-
-func (r refSet) add(kind refKind, ns, name string) {
-	if name != "" {
-		r.seen[string(kind)+"|"+ns+"/"+name] = true
+func newRefSet(configMaps, secrets int) refSet {
+	return refSet{
+		refConfigMap: make(map[types.NamespacedName]bool, configMaps),
+		refSecret:    make(map[types.NamespacedName]bool, secrets),
 	}
 }
 
-func (r refSet) has(kind refKind, ns, name string) bool {
-	return r.seen[string(kind)+"|"+ns+"/"+name] || r.args[ns+"|"+name]
+func (r refSet) add(kind refKind, ns, name string) {
+	key := types.NamespacedName{Namespace: ns, Name: name}
+	if used, candidate := r[kind][key]; candidate && !used {
+		r[kind][key] = true
+	}
+}
+
+// addAnyKind marks a name cited in a container's args or command, which cannot
+// be attributed to a kind.
+func (r refSet) addAnyKind(ns, name string) {
+	r.add(refConfigMap, ns, name)
+	r.add(refSecret, ns, name)
 }
 
 // addPodSpec collects every reference a pod spec can carry: volumes (including
@@ -183,7 +199,7 @@ func (r refSet) addPodSpec(ns string, spec *corev1.PodSpec) {
 	for i := range spec.ImagePullSecrets {
 		r.add(refSecret, ns, spec.ImagePullSecrets[i].Name)
 	}
-	for _, pc := range specContainers(spec) {
+	for pc := range eachContainer(spec) {
 		r.addContainer(ns, pc.Spec)
 		r.addArgs(ns, pc.Spec)
 	}
@@ -197,7 +213,7 @@ func nameRune(c rune) bool {
 
 func notNameRune(c rune) bool { return !nameRune(c) }
 
-// addArgs indexes whole command-line tokens, not substrings: "--operator-image"
+// addArgs looks up whole command-line tokens, not substrings: "--operator-image"
 // must not cite "operator". Each "/" segment is a name in the pod's namespace
 // and in the one the previous segment names (`--configmap=ns/name`).
 func (r refSet) addArgs(ns string, c *corev1.Container) {
@@ -206,9 +222,9 @@ func (r refSet) addArgs(ns string, c *corev1.Container) {
 			for token := range strings.FieldsFuncSeq(arg, notNameRune) {
 				prev := ""
 				for name := range strings.SplitSeq(token, "/") {
-					r.args[ns+"|"+name] = true
+					r.addAnyKind(ns, name)
 					if prev != "" {
-						r.args[prev+"|"+name] = true
+						r.addAnyKind(prev, name)
 					}
 					prev = name
 				}
@@ -327,7 +343,7 @@ func (r refSet) addIngress(ing *networkingv1.Ingress) {
 }
 
 // addGateway collects the certificates a Gateway's listeners serve. A ref kind
-// other than Secret is indexed too: it can only hide a same-named leftover.
+// other than Secret is looked up too: it can only hide a same-named leftover.
 func (r refSet) addGateway(gw *unstructured.Unstructured) {
 	listeners, _, _ := unstructured.NestedSlice(gw.Object, "spec", "listeners")
 	for _, raw := range listeners {

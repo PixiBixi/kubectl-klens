@@ -43,7 +43,7 @@ func reportMissing(ctx context.Context, c kube.Clients, f kube.Flags, out io.Wri
 		if p.Spec.Resources != nil {
 			shared = pick(p.Spec.Resources) // set at pod level: covers every container
 		}
-		for _, pc := range podContainers(p) {
+		for pc := range eachContainer(&p.Spec) {
 			if pc.Kind == kindEph {
 				continue // ephemeral containers cannot carry resources
 			}

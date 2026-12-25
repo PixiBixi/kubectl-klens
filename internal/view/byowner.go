@@ -63,7 +63,7 @@ const unknownForCNPG = "probes,images"
 // carries the replica count (see replicasOf). It works unmodified through
 // every one of these views because none of them reads pod.Status directly -
 // qosClass has an explicit spec-only fallback for exactly this case, and
-// everything else (podContainers, a container's Readiness/Liveness/
+// everything else (eachContainer, a container's Readiness/Liveness/
 // StartupProbe) reads the container spec. A view that reads runtime state must
 // not be given ByOwner in the registry - TestByOwnerFlags is the guard.
 //

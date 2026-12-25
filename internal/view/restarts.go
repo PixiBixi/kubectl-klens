@@ -37,7 +37,7 @@ func Restarts(ctx context.Context, c kube.Clients, f kube.Flags, args []string, 
 	var list []entry
 	for i := range pods {
 		p := &pods[i]
-		for _, pcs := range podContainerStatuses(p) {
+		for pcs := range eachContainerStatus(p) {
 			cs := pcs.Status
 			if cs.RestartCount == 0 {
 				continue
