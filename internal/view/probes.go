@@ -17,7 +17,7 @@ import (
 // (which silently serves 5xx during rollouts) is as visible as a missing
 // liveness probe. Batch (Job/CronJob) pods are excluded since they aren't
 // servers - under --by-owner that exclusion is automatic, because Jobs are not
-// one of the four kinds podsForView reads. Rows default to VERDICT (risk)
+// one of the six kinds podsForView reads. Rows default to VERDICT (risk)
 // order, riskiest at the bottom.
 func Probes(ctx context.Context, c kube.Clients, f kube.Flags, args []string, out io.Writer) error {
 	pods, err := podsForView(ctx, c, f)

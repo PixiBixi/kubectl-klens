@@ -12,6 +12,7 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/PixiBixi/kubectl-klens/internal/kube"
 )
@@ -62,9 +63,9 @@ func Ingress(ctx context.Context, c kube.Clients, f kube.Flags, args []string, o
 		}
 	}
 	ports := servicePorts(svcs)
-	haveSecret := make(map[string]bool, len(secrets))
+	haveSecret := make(map[types.NamespacedName]bool, len(secrets))
 	for i := range secrets {
-		haveSecret[secrets[i].Namespace+"/"+secrets[i].Name] = true
+		haveSecret[objKey(&secrets[i].ObjectMeta)] = true
 	}
 	paint := kube.NewPainter(f)
 
@@ -148,7 +149,7 @@ func pathOrRoot(p string) string {
 
 // ingressVerdict checks one rule against the cluster. The first matching rule
 // wins and the rules are total.
-func ingressVerdict(ns string, b *networkingv1.IngressBackend, ports map[string]servicePortSet, secret string, covered, secretsKnown bool, haveSecret map[string]bool) (verdict, sev string) {
+func ingressVerdict(ns string, b *networkingv1.IngressBackend, ports map[types.NamespacedName]servicePortSet, secret string, covered, secretsKnown bool, haveSecret map[types.NamespacedName]bool) (verdict, sev string) {
 	switch {
 	case b == nil || (b.Service == nil && b.Resource != nil):
 		// A resource backend (a storage bucket, an APIs object) is not something
@@ -158,13 +159,13 @@ func ingressVerdict(ns string, b *networkingv1.IngressBackend, ports map[string]
 	case b.Service == nil:
 		return "NO-SERVICE", "bad"
 	}
-	set, ok := ports[ns+"/"+b.Service.Name]
+	set, ok := ports[types.NamespacedName{Namespace: ns, Name: b.Service.Name}]
 	switch {
 	case !ok:
 		return "NO-SERVICE", "bad" // the service the rule routes to does not exist
 	case !set.has(b.Service.Port):
 		return "NO-PORT", "bad" // the service exists but does not expose that port
-	case covered && secret != "" && secretsKnown && !haveSecret[ns+"/"+secret]:
+	case covered && secret != "" && secretsKnown && !haveSecret[types.NamespacedName{Namespace: ns, Name: secret}]:
 		return "NO-SECRET", "bad" // TLS declared, certificate secret missing: the controller serves its default cert
 	case !covered:
 		return "NO-TLS", "warn" // reachable over plaintext only
@@ -186,10 +187,10 @@ func (s servicePortSet) has(p networkingv1.ServiceBackendPort) bool {
 	return s.numbers[p.Number]
 }
 
-// servicePorts indexes every service's ports by number and by name, keyed
-// "ns/name", so a backend reference is checked without a second lookup.
-func servicePorts(svcs []corev1.Service) map[string]servicePortSet {
-	out := make(map[string]servicePortSet, len(svcs))
+// servicePorts indexes every service's ports by number and by name, so a
+// backend reference is checked without a second lookup.
+func servicePorts(svcs []corev1.Service) map[types.NamespacedName]servicePortSet {
+	out := make(map[types.NamespacedName]servicePortSet, len(svcs))
 	for i := range svcs {
 		s := &svcs[i]
 		set := servicePortSet{numbers: map[int32]bool{}, names: map[string]bool{}}
@@ -199,7 +200,7 @@ func servicePorts(svcs []corev1.Service) map[string]servicePortSet {
 				set.names[p.Name] = true
 			}
 		}
-		out[s.Namespace+"/"+s.Name] = set
+		out[objKey(&s.ObjectMeta)] = set
 	}
 	return out
 }
