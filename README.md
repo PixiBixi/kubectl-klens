@@ -231,7 +231,8 @@ rights on nodes, `spread` loses zones and `terminating` the node blocker.
 Pickers only in a terminal; piped (script, CI) it falls back to plain listings.
 In a picker, `/` filters as you type. A single-key secret skips the key picker.
 With `-A` or a glob, a name found in several namespaces is an error that lists
-them.
+them. On a terminal, control characters in a value are shown escaped (`\r`,
+`\x1b`); piped, the value is written byte for byte.
 
 ## Flags
 

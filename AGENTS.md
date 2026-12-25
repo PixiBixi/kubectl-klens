@@ -99,8 +99,11 @@ Three packages under `internal/`, layered cli → view → kube:
   `restarts` keep a bespoke count-descending default (overridden by `--sort`).
   Views colorize status cells by building `paint := kube.NewPainter(f)` and
   wrapping cells (`paint.OK/Warn/Bad/Muted` or the `paint.Status` classifier).
-- **`internal/kube`** - kubeconfig plumbing (`NewClients`, `CurrentNamespace`,
-  `clientConfig` via deferred loading rules + context override), the `Clients`
+  A painted string is meant for `Table.Row`; printed anywhere else it goes
+  through `paint.Escape` (guard: `TestColorTagNeverPrinted`).
+- **`internal/kube`** - kubeconfig plumbing (`Loader` with `NewClients` and
+  `CurrentNamespace`, the config cached per kubeconfig path + context so it is
+  read once), the `Clients`
   bundle (embedded `kubernetes.Interface` + `Dynamic` for CRDs), the `Flags`
   struct with `Scope()`, `scope.go` (`ResolveScope` expands and validates `-n`,
   including globs) plus the `listScoped` fan-out that turns a multi-namespace

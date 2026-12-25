@@ -14,7 +14,8 @@ main.go                 wires BuildInfo + os streams → cli.NewApp → App.Run
 
 `App` holds injected `NewClient` and `Namespace` functions so `Run` is testable
 without a real cluster; `NewApp` wires the production versions
-(`kube.NewClients`, `kube.CurrentNamespace`) and `os.Stdout/os.Stderr`. See
+(the `NewClients` and `CurrentNamespace` methods of one shared `kube.Loader`)
+and `os.Stdout/os.Stderr`. See
 [`cli.go`](../internal/cli/cli.go).
 
 `commands` (a package-level `[]Command`) is the **single registry** of every
@@ -144,7 +145,7 @@ to the shell's stdout, so an error would be pasted into the user's command line.
 guard test**:
 
 - `true` + user passed neither `-n` nor `-A` → the dispatcher resolves the
-  current kubeconfig namespace (`kube.CurrentNamespace`, i.e. the kubens/kubectx
+  current kubeconfig namespace (`kube.Loader.CurrentNamespace`, i.e. the kubens/kubectx
   namespace) and sets `Flags.Namespace` before running.
 - `false` → the command lists across all namespaces by default.
 
@@ -224,6 +225,7 @@ a field selector instead of listing everything and filtering in the loop:
 | `node-ips <node>` | `metadata.name=<node>` (only when a node is named)                                         |
 | `certs`           | `type=kubernetes.io/tls` on secrets                                                        |
 | `secret <name>`   | `metadata.name=<name>` on secrets (only under `-A` or a glob, otherwise one `Get`)         |
+| `secret` (piped)  | no selector: `ListSecretRows` asks for the server-side Table, so `data` is never fetched   |
 | `netpol`          | `status.phase!=Failed,status.phase!=Succeeded`, plus `spec.hostNetwork=false` without `-n` |
 | `max-pods`        | `status.phase!=Failed,status.phase!=Succeeded`                                             |
 | `pods-per-node`   | `status.phase!=Failed,status.phase!=Succeeded`                                             |
@@ -253,7 +255,15 @@ All columnar output goes through `kube.NewTable(out, painter, headers...)`.
 - **Sanitized cells.** `Row` escapes control characters and any escape sequence
   other than the `Painter`'s own colors: cell content is written by whoever can
   write to the cluster. `Multiline()` lets newlines and tabs through, for the
-  one table that prints raw values (`secret <name> all`).
+  one table that prints raw values (`secret <name> all`). A color code is the
+  painter's own only when it carries the per-process `colorTag`, which `Row`
+  strips: a color sequence coming from cluster data is escaped like any other.
+  A painted string printed outside a `Table` must go through `paint.Escape`
+  (or `EscapeMultiline`), or the tag reaches the terminal;
+  `TestColorTagNeverPrinted` is the guard.
+- **Cell width cap.** In a table of more than one row, a cell of a non-last
+  column wider than `maxCellWidth` (300) is cut with `...` at `Flush`; sorting
+  and filtering still see the full value.
 - **Name filter.** `FilterBy(columns, names)` drops, at `Flush` and before the
   sort, every row where none of the columns matches one of the names
   (`path.Match` globs, ANSI stripped, except that `*` also crosses `/` and a
@@ -280,9 +290,10 @@ detection. `IsTTY` checks whether the writer is a terminal.
 
 ### kubeconfig plumbing (`internal/kube/client.go`)
 
-`clientConfig` builds a deferred-loading `clientcmd.ClientConfig` from the
-default loading rules plus the explicit `--kubeconfig` path and `--context`
-override. `Client` builds the clientset and sets two things on the `rest.Config`:
+`Loader.clientConfig` builds a deferred-loading `clientcmd.ClientConfig` from
+the default loading rules plus the explicit `--kubeconfig` path and `--context`
+override, and caches it per (path, context) so the dispatcher reads the
+kubeconfig once for both the client and the namespace. `Client` builds the clientset and sets two things on the `rest.Config`:
 
 - `Timeout` from `Flags.RequestTimeout` (`--request-timeout`, default 1m0s, `0`
   disables) - without it, a hung control plane hangs the command indefinitely,
@@ -293,7 +304,7 @@ override. `Client` builds the clientset and sets two things on the `rest.Config`
   `client_test.go` guards it. See [performance.md](performance.md#client-configuration)
   for the measurements.
 
-`CurrentNamespace` reads the active context's namespace (defaulting to
+`Loader.CurrentNamespace` reads the active context's namespace (defaulting to
 `default`).
 
 > **Protobuf is already the default - do not "optimise" it.** Setting
@@ -341,7 +352,7 @@ two verdict columns, so `flushNetpol` registers a rank on both `INGRESS` and
 
 ## Shared view helpers (`internal/view/view.go`)
 
-- `podContainers(p)` / `podContainerStatuses(p)` enumerate a pod's containers in
+- `eachContainer(spec)` / `eachContainerStatus(p)` iterate a pod's containers in
   startup order - **init, then app, then ephemeral** - each tagged with its kind
   (`app`/`init`/`eph`, surfaced as the `KIND` column). Pod views must use these
   rather than walking `p.Spec.Containers`: init containers carry the same
@@ -472,7 +483,7 @@ colored too, not only the anomaly.
    fetching pods / Services+Secrets, which is the single biggest win available
    (see [performance.md](performance.md#the-pattern-that-pays-lazy-and-narrowed-lists)).
    Enumerate containers via
-   `podContainers`/`podContainerStatuses`. **Iterate API objects by index, not by
+   `eachContainer`/`eachContainerStatus`. **Iterate API objects by index, not by
    value** - `for i := range pods { p := &pods[i] }`, and take `*corev1.Pod` in
    helpers. gocritic's `performance` tag is enabled in `.golangci.yml` and fails
    CI on `for _, p := range pods`, because `corev1.Pod` is 1192 bytes (`Node` 768,
