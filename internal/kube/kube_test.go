@@ -20,7 +20,7 @@ func TestLabel(t *testing.T) {
 	}
 	// With color on, the placeholder is muted (gray); a present value is not.
 	color := NewPainter(Flags{Color: true})
-	if got := Label(color, m, "missing"); got != "\x1b[90m<none>\x1b[0m" {
+	if got := color.Escape(Label(color, m, "missing")); got != "\x1b[90m<none>\x1b[0m" {
 		t.Errorf("missing label not muted: %q", got)
 	}
 	if got := Label(color, m, "a"); got != "1" {

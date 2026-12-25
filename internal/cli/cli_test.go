@@ -782,3 +782,11 @@ func TestCommandHelp(t *testing.T) {
 		t.Errorf("bad flag: code %d, stdout %q, stderr %q", code, out.String(), errw.String())
 	}
 }
+
+func TestFailEscapesMessage(t *testing.T) {
+	var out, errw bytes.Buffer
+	testApp(&out, &errw).fail("%v", "denied\nby \x1b[2Jhook")
+	if got, want := errw.String(), "error: denied\nby "+`\x1b[2Jhook`+"\n"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}

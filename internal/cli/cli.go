@@ -183,7 +183,8 @@ type App struct {
 
 // NewApp returns an App backed by the real kube client and os streams.
 func NewApp(info BuildInfo) App {
-	return App{Info: info, NewClient: kube.NewClients, Namespace: kube.CurrentNamespace, Out: os.Stdout, Err: os.Stderr}
+	var l kube.Loader // shared, so the kubeconfig is read once
+	return App{Info: info, NewClient: l.NewClients, Namespace: l.CurrentNamespace, Out: os.Stdout, Err: os.Stderr}
 }
 
 // Run parses args, dispatches the subcommand, and returns a process exit code.
@@ -298,7 +299,7 @@ func (a App) Run(args []string) int {
 	}
 	if f.Watch {
 		paint := kube.NewPainter(f)
-		header := func() string { return paint.Muted(watchHeader(f.Interval, args, time.Now())) }
+		header := func() string { return paint.Escape(paint.Muted(watchHeader(f.Interval, args, time.Now()))) }
 		err = watch(ctx, a.Out, f.Interval, header, func(w io.Writer) error {
 			return cmd.Run(ctx, client, f, pos, w)
 		})
@@ -328,9 +329,10 @@ func (a App) Run(args []string) int {
 	}
 }
 
-// fail reports a dispatch error on stderr and returns the exit code for it.
+// fail reports a dispatch error on stderr and returns the exit code for it. The
+// message is escaped: apiserver errors can quote cluster-controlled text.
 func (a App) fail(format string, args ...any) int {
-	fmt.Fprintf(a.Err, "error: "+format+"\n", args...)
+	fmt.Fprintln(a.Err, "error: "+kube.Painter{}.EscapeMultiline(fmt.Sprintf(format, args...)))
 	return 1
 }
 

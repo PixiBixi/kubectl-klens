@@ -24,21 +24,34 @@ type Clients struct {
 	Metadata metadata.Interface
 }
 
+// Loader reads the kubeconfig once for both the clients and the current
+// namespace. Not safe for concurrent use.
+type Loader struct {
+	kubeconfig, context string
+	config              clientcmd.ClientConfig
+}
+
 // clientConfig builds the deferred loading config from the default loading
 // rules plus the explicit kubeconfig path and context override. Same pattern
-// as kubearch. Shared by NewClients and CurrentNamespace.
-func clientConfig(f Flags) clientcmd.ClientConfig {
+// as kubearch. The result caches the parsed files, so it is kept for the next
+// call with the same path and context.
+func (l *Loader) clientConfig(f Flags) clientcmd.ClientConfig {
+	if l.config != nil && l.kubeconfig == f.Kubeconfig && l.context == f.Context {
+		return l.config
+	}
 	// Empty values are no-ops: ExplicitPath "" falls back to KUBECONFIG/~/.kube,
 	// CurrentContext "" keeps the kubeconfig's own.
 	loadingRules := clientcmd.NewDefaultClientConfigLoadingRules()
 	loadingRules.ExplicitPath = f.Kubeconfig
 	overrides := &clientcmd.ConfigOverrides{CurrentContext: f.Context}
-	return clientcmd.NewNonInteractiveDeferredLoadingClientConfig(loadingRules, overrides)
+	l.kubeconfig, l.context = f.Kubeconfig, f.Context
+	l.config = clientcmd.NewNonInteractiveDeferredLoadingClientConfig(loadingRules, overrides)
+	return l.config
 }
 
 // restConfig resolves the kubeconfig into a REST config both clients share.
-func restConfig(f Flags) (*rest.Config, error) {
-	cfg, err := clientConfig(f).ClientConfig()
+func (l *Loader) restConfig(f Flags) (*rest.Config, error) {
+	cfg, err := l.clientConfig(f).ClientConfig()
 	if err != nil {
 		return nil, err
 	}
@@ -70,8 +83,8 @@ func restConfig(f Flags) (*rest.Config, error) {
 // NewClients builds the typed and dynamic clients from the resolved kubeconfig.
 // Both are created up front: it costs two structs and no round trip, and the
 // dynamic client only talks to the apiserver when a view lists a CRD.
-func NewClients(f Flags) (Clients, error) {
-	cfg, err := restConfig(f)
+func (l *Loader) NewClients(f Flags) (Clients, error) {
+	cfg, err := l.restConfig(f)
 	if err != nil {
 		return Clients{}, err
 	}
@@ -93,7 +106,7 @@ func NewClients(f Flags) (Clients, error) {
 // CurrentNamespace returns the namespace of the active kubeconfig context - the
 // "shell" namespace as set by kubens/kubectx - defaulting to "default" when the
 // context pins none.
-func CurrentNamespace(f Flags) (string, error) {
-	ns, _, err := clientConfig(f).Namespace()
+func (l *Loader) CurrentNamespace(f Flags) (string, error) {
+	ns, _, err := l.clientConfig(f).Namespace()
 	return ns, err
 }

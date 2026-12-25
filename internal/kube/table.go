@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"k8s.io/apimachinery/pkg/api/resource"
 )
@@ -147,9 +148,46 @@ func ageKey(cell string) float64 {
 
 const tableGap = 2
 
+// maxCellWidth caps a cell that every other row would be padded to: one huge
+// value anyone can write must not multiply the output by the row count.
+const maxCellWidth = 300
+
+const ellipsis = "..."
+
+// truncate cuts c to maxCellWidth visible columns, ellipsis included. Color
+// codes past the cut are kept, so a painted cell still ends with its reset.
+func truncate(c string) string {
+	if len(c) <= maxCellWidth || visibleWidth(c) <= maxCellWidth {
+		return c
+	}
+	var b strings.Builder
+	room := maxCellWidth - len(ellipsis)
+	for c != "" {
+		loc := ansiSeq.FindStringIndex(c)
+		if loc == nil {
+			loc = []int{len(c), len(c)}
+		}
+		if text := c[:loc[0]]; room >= 0 {
+			if n := utf8.RuneCountInString(text); n <= room {
+				b.WriteString(text)
+				room -= n
+			} else {
+				b.WriteString(string([]rune(text)[:room]))
+				b.WriteString(ellipsis)
+				room = -1
+			}
+		}
+		b.WriteString(c[loc[0]:loc[1]])
+		c = c[loc[1]:]
+	}
+	return b.String()
+}
+
 // Flush renders the table, applying the sort column if one was set. Columns are
 // padded to their widest visible cell plus a fixed gap; the last column is not
-// padded (no trailing whitespace).
+// padded (no trailing whitespace). Other cells are cut at maxCellWidth, after the
+// sort and filters read them, unless the row is alone: nothing is padded to it,
+// and "certs <name>" relies on it to print every name.
 func (t *Table) Flush() error {
 	t.filterRows()
 	hidden := t.hideRows()
@@ -164,6 +202,9 @@ func (t *Table) Flush() error {
 	}
 	for _, r := range t.rows {
 		for i := range min(len(widths), len(r)) {
+			if i < len(widths)-1 && len(t.rows) > 1 {
+				r[i] = truncate(r[i])
+			}
 			bytes += len(r[i])
 			widths[i] = max(widths[i], visibleWidth(r[i]))
 		}
@@ -179,7 +220,7 @@ func (t *Table) Flush() error {
 		if hidden == 1 {
 			noun = " row hidden "
 		}
-		b.WriteString(t.painter.Muted(strconv.Itoa(hidden) + noun + t.hideNote))
+		b.WriteString(t.painter.Escape(t.painter.Muted(strconv.Itoa(hidden) + noun + t.hideNote)))
 		b.WriteByte('\n')
 	}
 	_, err := io.WriteString(t.out, b.String())
@@ -259,7 +300,7 @@ func (t *Table) writeLine(b *strings.Builder, widths []int, cells []string, head
 	for i := range t.headers {
 		c := cell(cells, i)
 		if header {
-			c = t.painter.Header(c)
+			c = t.painter.Escape(t.painter.Header(c))
 		}
 		b.WriteString(c)
 		if i < last {

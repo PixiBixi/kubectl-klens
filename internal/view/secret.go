@@ -9,13 +9,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/manifoldco/promptui"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
-	"k8s.io/apimachinery/pkg/util/duration"
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/PixiBixi/kubectl-klens/internal/kube"
@@ -40,7 +38,7 @@ func Secret(ctx context.Context, c kube.Clients, f kube.Flags, args []string, ou
 	case len(args) >= 2 || len(args) == 1 && args[0] != "":
 		s, err = findSecret(ctx, c, f.Scope(), args[0])
 	case !kube.IsTTY(out):
-		return listSecrets(ctx, c, f, out)
+		return listSecrets(ctx, c, f, paint, out)
 	default:
 		s, err = pickSecret(ctx, c, f)
 	}
@@ -87,17 +85,16 @@ func findSecret(ctx context.Context, c kubernetes.Interface, scope kube.Scope, n
 	return nil, fmt.Errorf("secret %q exists in several namespaces, pick one with -n: %s", name, strings.Join(namespaces, ", "))
 }
 
-func listSecrets(ctx context.Context, c kubernetes.Interface, f kube.Flags, out io.Writer) error {
-	list, err := kube.ListSecrets(ctx, c, f.Scope(), metav1.ListOptions{})
+func listSecrets(ctx context.Context, c kube.Clients, f kube.Flags, paint kube.Painter, out io.Writer) error {
+	list, err := kube.ListSecretRows(ctx, c, f.Scope(), metav1.ListOptions{})
 	if err != nil {
 		return err
 	}
-	sortSecrets(list)
-	t := kube.NewTable(out, kube.NewPainter(f), "NS", "NAME", "TYPE", "KEYS", "AGE")
+	slices.SortFunc(list, func(a, b kube.SecretRow) int { return byNsName(&a.ObjectMeta, &b.ObjectMeta) })
+	t := kube.NewTable(out, paint, "NS", "NAME", "TYPE", "KEYS", "AGE")
 	for i := range list {
 		s := &list[i]
-		age := duration.HumanDuration(time.Since(s.CreationTimestamp.Time))
-		t.Row(s.Namespace, s.Name, string(s.Type), strconv.Itoa(len(s.Data)), age)
+		t.Row(s.Namespace, s.Name, s.Type, strconv.Itoa(s.Keys), age(s.CreationTimestamp))
 	}
 	return t.Flush()
 }
@@ -123,8 +120,17 @@ func emitValue(out io.Writer, paint kube.Painter, s *corev1.Secret, key string) 
 	if !ok {
 		return fmt.Errorf("key %q not found in secret %q", key, s.Name)
 	}
-	fmt.Fprintln(out, string(v))
+	fmt.Fprintln(out, valueText(string(v), kube.IsTTY(out)))
 	return nil
+}
+
+// valueText escapes a value bound for a terminal, which anyone able to write the
+// secret could otherwise drive. Piped values stay raw: scripts need the bytes.
+func valueText(v string, tty bool) string {
+	if !tty {
+		return v
+	}
+	return kube.Painter{}.EscapeMultiline(v)
 }
 
 func pickSecret(ctx context.Context, c kube.Clients, f kube.Flags) (*corev1.Secret, error) {
@@ -186,10 +192,6 @@ func substringSearcher(items []string) func(input string, index int) bool {
 	return func(input string, index int) bool {
 		return strings.Contains(strings.ToLower(items[index]), strings.ToLower(strings.TrimSpace(input)))
 	}
-}
-
-func sortSecrets(items []corev1.Secret) {
-	slices.SortFunc(items, func(a, b corev1.Secret) int { return byNsName(&a.ObjectMeta, &b.ObjectMeta) })
 }
 
 func sortedKeys(m map[string][]byte) []string {

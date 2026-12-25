@@ -51,7 +51,7 @@ func TestWatchSurvivesRenderError(t *testing.T) {
 	err := watch(ctx, &out, time.Millisecond, func() string { return "HEADER" }, func(w io.Writer) error {
 		calls++
 		if calls == 1 {
-			return errors.New("boom")
+			return errors.New("boom\x1b[31m")
 		}
 		fmt.Fprintln(w, "recovered")
 		cancel()
@@ -61,7 +61,7 @@ func TestWatchSurvivesRenderError(t *testing.T) {
 		t.Fatalf("watch returned %v, want nil", err)
 	}
 	got := out.String()
-	if !strings.Contains(got, "error: boom") {
+	if !strings.Contains(got, `error: boom\x1b[31m`) {
 		t.Errorf("transient error not reported:\n%s", got)
 	}
 	if !strings.Contains(got, "recovered") {

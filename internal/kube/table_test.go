@@ -255,11 +255,61 @@ func TestTableEscapesControlCharacters(t *testing.T) {
 		}
 	}
 	paint := Painter{enabled: true}
-	if in := paint.Bad("x"); paint.sanitize(in, false) != in {
-		t.Error("the painter's own colors must survive")
+	if got := paint.Escape(paint.Bad("x")); got != ansiRed+"x"+ansiReset {
+		t.Errorf("the painter's own colors must survive, got %q", got)
+	}
+	if got, want := paint.Escape(ansiGreen+"OK"+ansiReset), `\x1b[32mOK\x1b[0m`; got != want {
+		t.Errorf("a forged color must be escaped: got %q, want %q", got, want)
+	}
+	if got, want := paint.Escape("n "+paint.Bad("x"+ansiReset+ansiGreen+"y")), "n "+ansiRed+`x\x1b[0m\x1b[32my`+ansiReset; got != want {
+		t.Errorf("a forged color inside a painted cell must be escaped: got %q, want %q", got, want)
 	}
 	if got := paint.sanitize("\x1b[5mx", false); got != `\x1b[5mx` {
 		t.Errorf("a foreign sequence must not survive with color on, got %q", got)
+	}
+}
+
+func TestTableCapsCellWidth(t *testing.T) {
+	long := strings.Repeat("\u00e9", 5000)
+	paint := NewPainter(Flags{Color: true})
+	var buf bytes.Buffer
+	tbl := NewTable(&buf, paint, "NAME", "NOTE")
+	tbl.Row(paint.Bad(long), long)
+	tbl.Row("web", "x")
+	if err := tbl.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	rows := rowsOf(t, buf.String())
+	want := ansiRed + strings.Repeat("\u00e9", maxCellWidth-len(ellipsis)) + ellipsis + ansiReset + "  " + long
+	if rows[0] != want {
+		t.Errorf("want the first column cut and still reset, the last whole, got %d columns", visibleWidth(rows[0]))
+	}
+	if got := visibleWidth(rows[1]); got != maxCellWidth+tableGap+1 {
+		t.Errorf("short row is %d columns wide, want it aligned on the cap", got)
+	}
+
+	buf.Reset()
+	tbl = NewTable(&buf, NewPainter(Flags{}), "NAME", "NOTE")
+	tbl.Row(long, "x")
+	if err := tbl.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), long) {
+		t.Error("a row alone in its table must not be cut")
+	}
+}
+
+func TestTruncate(t *testing.T) {
+	for _, s := range []string{"", "web", strings.Repeat("a", maxCellWidth), ansiRed + strings.Repeat("a", maxCellWidth) + ansiReset} {
+		if got := truncate(s); got != s {
+			t.Errorf("%d columns must be kept as is", visibleWidth(s))
+		}
+	}
+	// The cut can fall exactly on a color boundary.
+	half := strings.Repeat("a", maxCellWidth-len(ellipsis))
+	want := ansiRed + half + ansiReset + ansiGreen + ellipsis + ansiReset
+	if got := truncate(ansiRed + half + ansiReset + ansiGreen + "bbbb" + ansiReset); got != want {
+		t.Errorf("got %q, want %q", got, want)
 	}
 }
 

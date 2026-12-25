@@ -3,11 +3,15 @@ package view
 import (
 	"bytes"
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 
 	"github.com/PixiBixi/kubectl-klens/internal/kube"
 )
@@ -40,6 +44,37 @@ func TestSecretListsWhenNoName(t *testing.T) {
 	}
 	if strings.Contains(out, "s3cr3t") {
 		t.Errorf("listing must not reveal values:\n%s", out)
+	}
+}
+
+// The piped listing must never request the payloads it does not print.
+func TestSecretListingAsksForTable(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if accept := r.Header.Get("Accept"); !strings.Contains(accept, "as=Table") {
+			t.Errorf("Accept = %q, want a Table", accept)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"kind":"Table","apiVersion":"meta.k8s.io/v1","metadata":{},
+			"columnDefinitions":[{"name":"Name"},{"name":"Type"},{"name":"Data"},{"name":"Age"}],
+			"rows":[
+				{"cells":["z","Opaque",12,"5d"],"object":{"metadata":{"name":"z","namespace":"b"}}},
+				{"cells":["tls","kubernetes.io/tls",2,"5d"],"object":{"metadata":{"name":"tls","namespace":"a"}}}]}`))
+	}))
+	defer srv.Close()
+	c, err := kubernetes.NewForConfig(&rest.Config{Host: srv.URL, QPS: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if err := Secret(t.Context(), kube.Clients{Interface: c}, kube.Flags{AllNamespaces: true}, nil, &buf); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for line := range strings.Lines(buf.String()) {
+		got = append(got, strings.Join(strings.Fields(line)[:4], " "))
+	}
+	if want := "NS NAME TYPE KEYS|a tls kubernetes.io/tls 2|b z Opaque 12"; strings.Join(got, "|") != want {
+		t.Errorf("got %q, want %q", strings.Join(got, "|"), want)
 	}
 }
 
@@ -151,5 +186,18 @@ func TestSecretAll(t *testing.T) {
 	named := secretWith("s", "a", corev1.SecretTypeOpaque, map[string][]byte{"all": []byte("v"), "k": []byte("w")})
 	if err := emitValue(&buf, kube.Painter{}, named, "all"); err != nil || buf.String() != "v\n" {
 		t.Errorf("a key named all wins over the keyword, got (%q, %v)", buf.String(), err)
+	}
+}
+
+// A terminal gets the value escaped, a pipe gets its exact bytes.
+func TestSecretValueEscapedOnTerminalOnly(t *testing.T) {
+	const v = "one\n\ttwo\x1b]52;c;eA==\x07\xff"
+	if got, want := valueText(v, true), "one\n\ttwo"+`\x1b]52;c;eA==\a\xff`; got != want {
+		t.Errorf("terminal: got %q, want %q", got, want)
+	}
+	var buf bytes.Buffer
+	s := secretWith("s", "a", corev1.SecretTypeOpaque, map[string][]byte{"k": []byte(v)})
+	if err := emitValue(&buf, kube.Painter{}, s, "k"); err != nil || buf.String() != v+"\n" {
+		t.Errorf("piped: got (%q, %v), want the raw bytes", buf.String(), err)
 	}
 }

@@ -17,7 +17,7 @@ func TestPainterDisabledIsNoOp(t *testing.T) {
 
 func TestPainterEnabledWraps(t *testing.T) {
 	paint := NewPainter(Flags{Color: true})
-	if got := paint.OK("Ready"); got != "\x1b[32mReady\x1b[0m" {
+	if got := paint.Escape(paint.OK("Ready")); got != "\x1b[32mReady\x1b[0m" {
 		t.Fatalf("OK = %q", got)
 	}
 	if got := paint.OK(""); got != "" {
@@ -34,7 +34,7 @@ func TestStatusClassifier(t *testing.T) {
 		"Whatever":         "",         // unknown: unchanged
 	}
 	for in, wantPrefix := range cases {
-		got := paint.Status(in)
+		got := paint.Escape(paint.Status(in))
 		if wantPrefix == "" {
 			if got != in {
 				t.Fatalf("Status(%q) = %q, want unchanged", in, got)
@@ -137,5 +137,38 @@ func TestResolveColor(t *testing.T) {
 	t.Setenv("KLENS_COLOR", "always")
 	if !ResolveColor("", &buf) {
 		t.Fatal("KLENS_COLOR=always must enable over NO_COLOR")
+	}
+}
+
+// colorTag only tells our colors from forged ones: it must not reach the output,
+// through a table (header, cell, hidden-rows line) or through Escape.
+func TestColorTagNeverPrinted(t *testing.T) {
+	paint := NewPainter(Flags{Color: true})
+	var buf bytes.Buffer
+	tbl := NewTable(&buf, paint, "NAME", "VERDICT")
+	tbl.HideRows("VERDICT", func(cell string) bool { return cell == "OK" }, "(use -A)")
+	tbl.Row(paint.Bad(strings.Repeat("x", 2*maxCellWidth)), "n "+paint.Warn("BAD"))
+	tbl.Row("web", Label(paint, nil))
+	tbl.Row("ok", paint.OK("OK"))
+	if err := tbl.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	buf.WriteString(paint.Escape("health " + paint.Status("Ready")))
+	buf.WriteString(paint.EscapeMultiline("a\n" + paint.Muted("b")))
+	marker := strings.Trim(colorTag, "\x1b[;")
+	if out := buf.String(); strings.Contains(out, marker) || strings.Count(out, ansiReset) != 8 {
+		t.Errorf("want 8 plain colored spans and no marker, got %q", out)
+	}
+}
+
+func TestPainterOffIsPassthrough(t *testing.T) {
+	paint := NewPainter(Flags{})
+	in := "Ready"
+	if n := testing.AllocsPerRun(100, func() {
+		if paint.OK(in) != in || paint.Status(in) != in || paint.Escape(in) != in {
+			t.Error("a disabled painter must return its input")
+		}
+	}); n != 0 {
+		t.Errorf("a disabled painter allocates %v times, want 0", n)
 	}
 }

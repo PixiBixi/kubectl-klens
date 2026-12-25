@@ -51,7 +51,7 @@ users:
 // list. Restoring the default would be a silent, invisible regression: nothing
 // fails, the command is just slower - hence a test rather than a comment.
 func TestNoClientSideThrottling(t *testing.T) {
-	cfg, err := restConfig(Flags{Kubeconfig: writeKubeconfig(t, "https://example.invalid")})
+	cfg, err := new(Loader).restConfig(Flags{Kubeconfig: writeKubeconfig(t, "https://example.invalid")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +61,7 @@ func TestNoClientSideThrottling(t *testing.T) {
 }
 
 func TestRestConfigSetsTimeout(t *testing.T) {
-	cfg, err := restConfig(Flags{
+	cfg, err := new(Loader).restConfig(Flags{
 		Kubeconfig:     writeKubeconfig(t, "https://example.invalid"),
 		RequestTimeout: 7 * time.Second,
 	})
@@ -132,5 +132,24 @@ func TestListPodsPagesWithoutThrottling(t *testing.T) {
 	// wantReqs-1 requests would sit behind the 5 QPS limiter, ~200ms each.
 	if budget := time.Duration(wantReqs) * 300 * time.Millisecond; elapsed > budget {
 		t.Errorf("paging took %v (budget %v), which looks rate-limited", elapsed, budget)
+	}
+}
+
+// TestLoaderReadsKubeconfigOnce: the file is gone after the first call, so a
+// second read would fail. Another path must not be served from the cache.
+func TestLoaderReadsKubeconfigOnce(t *testing.T) {
+	path := writeKubeconfig(t, "https://example.invalid")
+	var l Loader
+	if _, err := l.NewClients(Flags{Kubeconfig: path}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if ns, err := l.CurrentNamespace(Flags{Kubeconfig: path}); err != nil || ns != "default" {
+		t.Errorf("got (%q, %v), want the namespace from the loaded config", ns, err)
+	}
+	if _, err := l.CurrentNamespace(Flags{Kubeconfig: path + ".other"}); err == nil {
+		t.Error("a different kubeconfig must be loaded, not served from the cache")
 	}
 }

@@ -216,7 +216,7 @@ func TestAutoscalerColor(t *testing.T) {
 	}
 	out := buf.String()
 	// Cluster-wide health green in the summary line.
-	if !strings.Contains(out, "\x1b[32mHealthy\x1b[0m") {
+	if !strings.HasPrefix(out, "Cluster-wide: \x1b[32mHealthy\x1b[0m") {
 		t.Fatalf("cluster-wide Healthy not green:\n%s", out)
 	}
 }
@@ -226,5 +226,22 @@ func TestAutoscalerMissingConfigMap(t *testing.T) {
 	var buf bytes.Buffer
 	if err := Autoscaler(context.Background(), clients(c), kube.Flags{}, nil, &buf); err == nil {
 		t.Fatal("expected error when configmap is missing, got nil")
+	}
+}
+
+// The ConfigMap is cluster data: neither the raw echo nor the summary line may
+// carry its escape sequences, forged colors included.
+func TestAutoscalerEscapesStatus(t *testing.T) {
+	for _, tc := range []struct{ name, status, want string }{
+		{"unparsed", "odd\n\x1b[2J\x1b[32mok", "odd\n" + `\x1b[2J\x1b[32mok`},
+		{"summary", "time: \"a\\n\\e[32mb\"\nautoscalerStatus: Running\n", `@ a\n\x1b[32mb`},
+	} {
+		var buf bytes.Buffer
+		if err := renderAutoscalerStatus(tc.status, kube.Flags{Color: true}, &buf); err != nil {
+			t.Fatal(err)
+		}
+		if out := buf.String(); !strings.Contains(out, tc.want) || strings.Contains(out, "\x1b") {
+			t.Errorf("%s: got %q, want it to contain %q and no escape", tc.name, out, tc.want)
+		}
 	}
 }

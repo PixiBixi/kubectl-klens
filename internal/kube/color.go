@@ -1,6 +1,8 @@
 package kube
 
 import (
+	"crypto/rand"
+	"encoding/binary"
 	"io"
 	"os"
 	"regexp"
@@ -22,8 +24,22 @@ const (
 	ansiGray   = "\x1b[90m"
 )
 
+// colorTag is a random extra SGR parameter in every code the painter emits.
+// Cluster data cannot guess it, so sanitize can tell our colors from forged ones.
+var colorTag = newColorTag()
+
+func newColorTag() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:]) // never fails: crypto/rand aborts the program instead
+	return "\x1b[" + strconv.FormatUint(binary.LittleEndian.Uint64(b[:]), 10) + ";"
+}
+
+// tagged returns an ansi* code carrying colorTag.
+func tagged(code string) string { return colorTag + code[len("\x1b["):] }
+
 // Painter wraps strings in ANSI color when enabled; every method is a no-op
 // (returns its input unchanged) when color is disabled or the string is empty.
+// The result is meant for Table.Row; print it elsewhere through Escape.
 type Painter struct{ enabled bool }
 
 // NewPainter builds a Painter from the resolved Flags.Color bool.
@@ -33,7 +49,7 @@ func (p Painter) paint(code, s string) string {
 	if !p.enabled || s == "" {
 		return s
 	}
-	return code + s + ansiReset
+	return tagged(code) + s + tagged(ansiReset)
 }
 
 func (p Painter) OK(s string) string     { return p.paint(ansiGreen, s) }
@@ -59,12 +75,20 @@ func (p Painter) Status(s string) string {
 	return s
 }
 
-// ansiCodes are the only escape sequences a cell may carry.
+// ansiCodes are the only escape sequences a cell may carry, and only tagged.
 var ansiCodes = [...]string{ansiReset, ansiBold, ansiRed, ansiGreen, ansiYellow, ansiGray}
 
+// Escape makes s safe to print on one terminal line outside a Table: control
+// characters are escaped, the painter's own colors kept.
+func (p Painter) Escape(s string) string { return p.sanitize(s, false) }
+
+// EscapeMultiline is Escape for text meant to span lines: newlines and tabs
+// are kept.
+func (p Painter) EscapeMultiline(s string) string { return p.sanitize(s, true) }
+
 // sanitize escapes every non-printable character of s except the painter's own
-// color codes, so a string from the cluster cannot drive the terminal or forge
-// a row. multiline keeps newlines and tabs.
+// color codes, which lose their tag, so a string from the cluster cannot drive
+// the terminal, forge a row or color itself. multiline keeps newlines and tabs.
 func (p Painter) sanitize(s string, multiline bool) string {
 	var b strings.Builder
 	clean := 0 // s[:clean] is already in b
@@ -73,8 +97,14 @@ func (p Painter) sanitize(s string, multiline bool) string {
 			i++
 			continue
 		}
-		if n := p.colorCode(s[i:]); n > 0 {
-			i += n
+		if code := p.colorCode(s[i:]); code != "" {
+			if clean == 0 {
+				b.Grow(len(s))
+			}
+			b.WriteString(s[clean:i])
+			b.WriteString(code)
+			i += len(colorTag) + len(code) - len("\x1b[")
+			clean = i
 			continue
 		}
 		r, size := utf8.DecodeRuneInString(s[i:])
@@ -98,18 +128,22 @@ func (p Painter) sanitize(s string, multiline bool) string {
 
 func isPrintASCII(c byte) bool { return c >= ' ' && c <= '~' }
 
-// colorCode returns the length of the painter's color code s starts with, 0
-// when there is none or color is off.
-func (p Painter) colorCode(s string) int {
+// colorCode returns the untagged form of the painter's color code s starts
+// with, "" when there is none or color is off.
+func (p Painter) colorCode(s string) string {
 	if !p.enabled || s[0] != ansiEscape {
-		return 0
+		return ""
+	}
+	rest, ok := strings.CutPrefix(s, colorTag)
+	if !ok {
+		return ""
 	}
 	for _, c := range ansiCodes {
-		if strings.HasPrefix(s, c) {
-			return len(c)
+		if strings.HasPrefix(rest, c[len("\x1b["):]) {
+			return c
 		}
 	}
-	return 0
+	return ""
 }
 
 var ansiSeq = regexp.MustCompile(`\x1b\[[0-9;]*m`)

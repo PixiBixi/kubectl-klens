@@ -20,7 +20,7 @@ import (
 // Autoscaler reads the cluster-autoscaler-status ConfigMap from kube-system and
 // renders a cluster-wide summary line plus a per-nodegroup table. It accepts
 // both the structured-YAML status (cluster-autoscaler 1.30+) and the older
-// legacy text status, falling back to printing the raw value verbatim when
+// legacy text status, falling back to printing the value as is (escaped) when
 // neither format is recognized.
 func Autoscaler(ctx context.Context, c kube.Clients, f kube.Flags, args []string, out io.Writer) error {
 	cm, err := c.CoreV1().ConfigMaps("kube-system").Get(ctx, "cluster-autoscaler-status", metav1.GetOptions{})
@@ -43,16 +43,17 @@ type caGroup struct {
 }
 
 // renderAutoscalerStatus parses the status into a normalized model and writes a
-// summary line and nodegroup table, or echoes the input verbatim when neither
+// summary line and nodegroup table, or echoes the escaped input when neither
 // the YAML nor the legacy text format is recognized.
 func renderAutoscalerStatus(status string, f kube.Flags, out io.Writer) error {
 	paint := kube.NewPainter(f)
 	cw, groups, ok := parseAutoscalerStatus(status)
 	if !ok {
-		fmt.Fprintln(out, status)
+		// Always escaped: under --watch out is a buffer, so a TTY check would miss.
+		fmt.Fprintln(out, paint.EscapeMultiline(status))
 		return nil
 	}
-	fmt.Fprintln(out, clusterWideSummary(cw, paint))
+	fmt.Fprintln(out, paint.Escape(clusterWideSummary(cw, paint)))
 	if len(groups) == 0 {
 		return nil
 	}

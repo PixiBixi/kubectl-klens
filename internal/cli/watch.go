@@ -7,6 +7,8 @@ import (
 	"io"
 	"strings"
 	"time"
+
+	"github.com/PixiBixi/kubectl-klens/internal/kube"
 )
 
 // clearScreen homes the cursor and erases the display, the two escapes watch(1)
@@ -38,7 +40,7 @@ func watch(ctx context.Context, out io.Writer, interval time.Duration, header fu
 		}
 		body := frame.String()
 		if err != nil {
-			body = "error: " + err.Error() + "\n"
+			body = "error: " + kube.Painter{}.EscapeMultiline(err.Error()) + "\n"
 		}
 		fmt.Fprint(out, clearScreen, header(), "\n\n", body)
 		select {
