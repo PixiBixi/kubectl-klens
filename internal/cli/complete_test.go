@@ -232,3 +232,35 @@ func TestCompleteOffersByOwnerOnlyWhereSupported(t *testing.T) {
 		t.Fatalf("--by-owner must not be offered for nodes, got %v", got)
 	}
 }
+
+// TestChosenCommandSkipsFlagValues: a namespace or context can be named like a
+// command, and the value of a flag is never the command.
+func TestChosenCommandSkipsFlagValues(t *testing.T) {
+	for _, tc := range []struct {
+		prior []string
+		want  string // "" for none
+	}{
+		{[]string{"-n", "secret"}, ""},
+		{[]string{"-n", "secret", "pvc"}, "pvc"},
+		{[]string{"--namespace", "ingress", "pods-per-node"}, "pods-per-node"},
+		{[]string{"-namespace", "ingress", "pvc"}, "pvc"},
+		{[]string{"--context", "nodes", "--kubeconfig", "certs", "pvc"}, "pvc"},
+		{[]string{"--request-timeout", "nodes", "pvc"}, "pvc"},
+		{[]string{"--sort", "image", "pvc"}, "pvc"},
+		{[]string{"--namespace=ingress", "pvc"}, "pvc"}, // inline value: the next word counts
+		{[]string{"-A", "pvc"}, "pvc"},                  // a bool flag takes no value
+		{[]string{"--include-system", "pvc"}, "pvc"},
+		{[]string{"-w", "pvc"}, "pvc"},
+		{[]string{"image", "-n", "secret"}, "images"},
+		{[]string{"-n"}, ""},
+	} {
+		cmd, ok := chosenCommand(tc.prior)
+		if cmd.Name != tc.want || ok != (tc.want != "") {
+			t.Errorf("chosenCommand(%q) = %q, %v; want %q", tc.prior, cmd.Name, ok, tc.want)
+		}
+	}
+	// End to end: after "-n secret" the command is still to be typed.
+	if out := completeOut(t, "-n", "secret", "no"); !strings.Contains(out, "nodes") {
+		t.Errorf("want command names after a flag value:\n%s", out)
+	}
+}

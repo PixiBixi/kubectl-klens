@@ -133,14 +133,46 @@ func (a App) namespaceCompletions(prior []string, toComplete string) []string {
 }
 
 // chosenCommand returns the first already-typed word that resolves to a command
-// (honoring singular/plural aliases).
+// (honoring singular/plural aliases). The value of a flag is not a candidate: in
+// "-n secret" the word is a namespace.
 func chosenCommand(prior []string) (Command, bool) {
-	for _, w := range prior {
-		if c, ok := lookup(w); ok {
+	takesValue := valueFlags()
+	for i := 0; i < len(prior); i++ {
+		if takesValue(prior[i]) {
+			i++
+			continue
+		}
+		if c, ok := lookup(prior[i]); ok {
 			return c, true
 		}
 	}
 	return Command{}, false
+}
+
+// valueFlags reports whether a word is a flag consuming the next one. It asks a
+// FlagSet built from the dispatcher's own tables, so the two cannot drift.
+func valueFlags() func(word string) bool {
+	fs := flag.NewFlagSet("", flag.ContinueOnError)
+	var f kube.Flags
+	for _, gf := range globalFlags {
+		gf.register(fs, &f, "")
+	}
+	for _, cf := range commandFlags {
+		cf.register(fs, &f, Command{})
+	}
+	return func(word string) bool {
+		name, ok := strings.CutPrefix(word, "-")
+		if !ok {
+			return false
+		}
+		// "--flag=value" finds no flag here, rightly: its value is inline.
+		fl := fs.Lookup(strings.TrimPrefix(name, "-"))
+		if fl == nil {
+			return false
+		}
+		b, ok := fl.Value.(interface{ IsBoolFlag() bool })
+		return !ok || !b.IsBoolFlag()
+	}
 }
 
 func withPrefix(candidates []string, prefix string) []string {
