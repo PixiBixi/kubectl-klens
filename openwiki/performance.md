@@ -218,6 +218,10 @@ protobuf body decoded as it arrives. Three things the typed path cannot do:
 - **Pruning.** `metadata.managedFields` is skipped on the wire, never
   allocated. No view reads it.
 
+The reused buffer trusts a length prefix only up to `maxUpfront` (4 MiB, above
+etcd's 1.5 MiB object limit): past it, `wireReader.read` at most doubles what
+has already arrived, so a lying length cannot force a huge allocation.
+
 A non-protobuf answer falls back to `encoding/json`; a non-2xx keeps
 client-go's error (`Stream` decodes the `Status`). The fake clientset has no
 REST client, so tests take the typed path (`rawSource.usable`).

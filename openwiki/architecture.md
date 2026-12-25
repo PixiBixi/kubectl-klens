@@ -133,6 +133,11 @@ subcommand names, global flags, `--sort` columns (per the chosen command),
 from the same `commands` registry. `completion install` writes the shim into
 krew's bin dir (or `--dir`) and needs no cluster.
 
+The command being completed is the first prior word that names one, skipping
+the value of any flag that takes an argument (`valueFlags`, built from
+`globalFlags` and `commandFlags`): in `-n secret` the word is a namespace, not
+the `secret` command.
+
 One completion does hit the cluster: after `-n` / `--namespace` it lists
 namespaces, honouring a `--kubeconfig` or `--context` already typed on the line.
 It is bounded by a 2s timeout and returns **no candidates and no message** on
@@ -197,6 +202,8 @@ the current one's ListMeta is decoded (see
 [performance](performance.md#streaming-decode-and-page-prefetch)). With a fake
 clientset (no REST client), and for `ListCustom`/`ListSecretMeta`, they fall
 back to the client's own `List` through `scoped`/`cluster`.
+`walk` runs under its own cancelable context: when a page fails, the page
+already requested ahead of it is canceled and frees its slot.
 An unlimited `List` makes the apiserver materialize the whole collection in one
 response, which spikes memory on both ends on a cluster with tens of thousands
 of pods. Paging stays an implementation detail: callers get the full slice, and
@@ -212,7 +219,8 @@ still gets an answer. The measurement that picked 16 is in
 [performance](performance.md#the-pattern-that-pays-lazy-and-narrowed-lists).
 
 A view that needs one named secret calls `kube.GetSecret`, which counts against
-`MaxInFlight` like any list.
+`MaxInFlight` like any list. The wait for a slot (`acquireSlot`) gives up with
+`ctx`, so a canceled call does not queue behind running requests.
 
 On top of paging, eleven views push their filter **down to the apiserver** with
 a field selector instead of listing everything and filtering in the loop:
