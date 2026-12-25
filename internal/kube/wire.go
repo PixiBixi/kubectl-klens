@@ -357,17 +357,28 @@ func (d *wireReader) varint() (uint64, error) {
 	return 0, errTruncated
 }
 
-// read fills buf (grown if needed) with the next n bytes.
+// maxUpfront is the most read allocates on the word of a length prefix alone.
+// Above etcd's 1.5 MiB default request limit, so a real object never regrows.
+const maxUpfront = 4 << 20
+
+// read fills buf (grown if needed) with the next n bytes. Past maxUpfront it at
+// most doubles what already arrived, so a lying length cannot exhaust memory.
 func (d *wireReader) read(buf []byte, n int) ([]byte, error) {
-	if cap(buf) < n {
-		buf = make([]byte, n)
+	for got := 0; ; {
+		if size := got + min(n-got, max(got, maxUpfront)); cap(buf) < size {
+			grown := make([]byte, size)
+			copy(grown, buf[:got])
+			buf = grown
+		}
+		buf = buf[:min(n, cap(buf))]
+		if _, err := io.ReadFull(d.r, buf[got:]); err != nil {
+			return nil, eofIsTruncation(err)
+		}
+		if got = len(buf); got == n {
+			d.off += n
+			return buf, nil
+		}
 	}
-	buf = buf[:n]
-	if _, err := io.ReadFull(d.r, buf); err != nil {
-		return nil, eofIsTruncation(err)
-	}
-	d.off += n
-	return buf, nil
 }
 
 func (d *wireReader) skip(n int) error {

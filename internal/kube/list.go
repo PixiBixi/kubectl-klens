@@ -2,6 +2,8 @@ package kube
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"slices"
 	"sync"
 
@@ -19,21 +21,24 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/metadata"
 )
 
 // pager issues one List page. A streaming pager calls onMeta as soon as the
 // page's ListMeta is decoded, before its items; a plain one never calls it.
-type pager[T any] func(o metav1.ListOptions, onMeta func(metav1.ListMeta)) ([]T, metav1.ListMeta, error)
+type pager[T any] func(ctx context.Context, o metav1.ListOptions, onMeta func(metav1.ListMeta)) ([]T, metav1.ListMeta, error)
 
 // pageBounded issues one page request while holding a slot in inFlight. The slot
 // is held for the request alone, not for a whole paged walk: paging is
 // sequential per collection, so a walk holding its slot end to end would let a
 // handful of large collections monopolize the bound.
-func pageBounded[T any](page pager[T], opts metav1.ListOptions, onMeta func(metav1.ListMeta)) ([]T, metav1.ListMeta, error) {
-	inFlight <- struct{}{}
-	defer func() { <-inFlight }()
-	return page(opts, onMeta)
+func pageBounded[T any](ctx context.Context, page pager[T], opts metav1.ListOptions, onMeta func(metav1.ListMeta)) ([]T, metav1.ListMeta, error) {
+	if err := acquireSlot(ctx); err != nil {
+		return nil, metav1.ListMeta{}, err
+	}
+	defer releaseSlot()
+	return page(ctx, opts, onMeta)
 }
 
 // ChunkSize is how many objects each List request asks for. Bounded to protect
@@ -50,6 +55,19 @@ const MaxInFlight = 32
 // process: every List in the binary goes through it.
 var inFlight = make(chan struct{}, MaxInFlight)
 
+// acquireSlot waits for a slot in inFlight, or gives up with ctx: a canceled
+// call must not queue behind requests that are still running.
+func acquireSlot(ctx context.Context) error {
+	select {
+	case inFlight <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func releaseSlot() { <-inFlight }
+
 // listAll drains a paginated collection, following the server's continue token
 // until it stops handing one out. Callers get the full slice, so paging stays an
 // implementation detail of this package.
@@ -61,9 +79,9 @@ var inFlight = make(chan struct{}, MaxInFlight)
 // A continue token can expire mid-walk on a very slow client (the apiserver
 // returns 410 Gone); that surfaces as an error rather than a silent short read,
 // which is the right outcome for a one-shot CLI that finishes in seconds.
-func listAll[T any](opts metav1.ListOptions, page func(metav1.ListOptions) ([]T, metav1.ListMeta, error)) ([]T, error) {
-	return walk(opts, func(o metav1.ListOptions, _ func(metav1.ListMeta)) ([]T, metav1.ListMeta, error) {
-		return page(o)
+func listAll[T any](ctx context.Context, opts metav1.ListOptions, page func(context.Context, metav1.ListOptions) ([]T, metav1.ListMeta, error)) ([]T, error) {
+	return walk(ctx, opts, func(ctx context.Context, o metav1.ListOptions, _ func(metav1.ListMeta)) ([]T, metav1.ListMeta, error) {
+		return page(ctx, o)
 	})
 }
 
@@ -80,11 +98,11 @@ type pageResult[T any] struct {
 	err   error
 }
 
-func startPage[T any](page pager[T], o metav1.ListOptions) inflightPage[T] {
+func startPage[T any](ctx context.Context, page pager[T], o metav1.ListOptions) inflightPage[T] {
 	p := inflightPage[T]{meta: make(chan metav1.ListMeta, 1), res: make(chan pageResult[T], 1)}
 	go func() {
 		sent := false
-		items, meta, err := pageBounded(page, o, func(m metav1.ListMeta) {
+		items, meta, err := pageBounded(ctx, page, o, func(m metav1.ListMeta) {
 			if !sent {
 				sent = true
 				p.meta <- m
@@ -101,19 +119,23 @@ func startPage[T any](page pager[T], o metav1.ListOptions) inflightPage[T] {
 // walk is listAll over a pager. Page N+1 is requested as soon as page N's
 // continue token is known; with a streaming pager that is before N's items are
 // decoded, so fetch and decode overlap instead of alternating.
-func walk[T any](opts metav1.ListOptions, page pager[T]) ([]T, error) {
+func walk[T any](ctx context.Context, opts metav1.ListOptions, page pager[T]) ([]T, error) {
+	// When page N fails, N+1 may already be running: cancel it on the way out so
+	// it frees its slot. Its channels are buffered, the goroutine never blocks.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	opts.Limit = ChunkSize
 	var (
 		pages [][]T
 		total int
 	)
-	for p := startPage(page, opts); ; {
+	for p := startPage(ctx, page, opts); ; {
 		meta := <-p.meta
 		var next inflightPage[T]
 		if meta.Continue != "" {
 			o := opts
 			o.Continue = meta.Continue
-			next = startPage(page, o)
+			next = startPage(ctx, page, o)
 		}
 		r := <-p.res
 		if r.err != nil {
@@ -154,7 +176,7 @@ func listScoped[T any, PT interface {
 		if len(names) == 1 {
 			ns = names[0]
 		}
-		return walk(opts, inNamespace(ctx, page, ns))
+		return walk(ctx, opts, inNamespace(page, ns))
 	}
 	if len(names) > MaxNamespaceFanout {
 		all, err := listWideFiltered[T, PT](ctx, s, opts, page)
@@ -166,7 +188,7 @@ func listScoped[T any, PT interface {
 	fns := make([]func(context.Context) error, len(names))
 	for i, ns := range names {
 		fns[i] = func(ctx context.Context) (err error) {
-			per[i], err = walk(opts, inNamespace(ctx, page, ns))
+			per[i], err = walk(ctx, opts, inNamespace(page, ns))
 			return err
 		}
 	}
@@ -180,8 +202,8 @@ func listScoped[T any, PT interface {
 type nsPager[T any] func(ctx context.Context, ns string, o metav1.ListOptions, onMeta func(metav1.ListMeta)) ([]T, metav1.ListMeta, error)
 
 // inNamespace binds a namespaced page func to one namespace.
-func inNamespace[T any](ctx context.Context, page nsPager[T], ns string) pager[T] {
-	return func(o metav1.ListOptions, onMeta func(metav1.ListMeta)) ([]T, metav1.ListMeta, error) {
+func inNamespace[T any](page nsPager[T], ns string) pager[T] {
+	return func(ctx context.Context, o metav1.ListOptions, onMeta func(metav1.ListMeta)) ([]T, metav1.ListMeta, error) {
 		return page(ctx, ns, o, onMeta)
 	}
 }
@@ -216,7 +238,7 @@ func listWideFiltered[T any, PT interface {
 	*T
 	metav1.Object
 }](ctx context.Context, s Scope, opts metav1.ListOptions, page nsPager[T]) ([]T, error) {
-	all, err := walk(opts, inNamespace(ctx, page, ""))
+	all, err := walk(ctx, opts, inNamespace(page, ""))
 	if err != nil {
 		return nil, err
 	}
@@ -238,6 +260,8 @@ func listWideFiltered[T any, PT interface {
 		}
 		n++
 	}
+	// Release what the dropped objects point to: the tail shares all's array.
+	clear(all[n:])
 	return all[:n], nil
 }
 
@@ -288,7 +312,7 @@ func typedScoped[T any, PT protoItem[T], L pageMeta, I lister[L]](ctx context.Co
 
 // cluster lists a cluster-scoped resource.
 func cluster[T any, L pageMeta, I lister[L]](ctx context.Context, l I, opts metav1.ListOptions, items func(L) []T) ([]T, error) {
-	return listAll(opts, func(o metav1.ListOptions) ([]T, metav1.ListMeta, error) {
+	return listAll(ctx, opts, func(ctx context.Context, o metav1.ListOptions) ([]T, metav1.ListMeta, error) {
 		return fetch(ctx, l, items, o)
 	})
 }
@@ -298,7 +322,7 @@ func typedCluster[T any, PT protoItem[T], L pageMeta, I lister[L]](ctx context.C
 	if !raw.usable() {
 		return cluster(ctx, l, opts, items)
 	}
-	return walk(opts, func(o metav1.ListOptions, onMeta func(metav1.ListMeta)) ([]T, metav1.ListMeta, error) {
+	return walk(ctx, opts, func(ctx context.Context, o metav1.ListOptions, onMeta func(metav1.ListMeta)) ([]T, metav1.ListMeta, error) {
 		return rawPage[T, PT](ctx, raw, "", o, onMeta)
 	})
 }
@@ -323,8 +347,10 @@ func ListSecrets(ctx context.Context, c kubernetes.Interface, s Scope, opts meta
 
 // GetSecret returns one secret, within the MaxInFlight bound.
 func GetSecret(ctx context.Context, c kubernetes.Interface, ns, name string) (*corev1.Secret, error) {
-	inFlight <- struct{}{}
-	defer func() { <-inFlight }()
+	if err := acquireSlot(ctx); err != nil {
+		return nil, err
+	}
+	defer releaseSlot()
 	return c.CoreV1().Secrets(ns).Get(ctx, name, metav1.GetOptions{})
 }
 
@@ -347,6 +373,101 @@ func ListSecretMeta(ctx context.Context, c Clients, s Scope, opts metav1.ListOpt
 	gvr := corev1.SchemeGroupVersion.WithResource("secrets")
 	at := func(ns string) metadata.ResourceInterface { return c.Metadata.Resource(gvr).Namespace(ns) }
 	return scoped(ctx, s, opts, at, func(l *metav1.PartialObjectMetadataList) []metav1.PartialObjectMetadata { return l.Items })
+}
+
+// SecretRow is one secret as a listing shows it: how many keys it holds, never
+// their values.
+type SecretRow struct {
+	metav1.ObjectMeta
+	Type string
+	Keys int
+}
+
+// tableAccept asks the apiserver for the Table kubectl prints from. No plain
+// JSON alternative: a server without Tables must refuse, not send the payloads.
+const tableAccept = "application/json;as=Table;v=v1;g=meta.k8s.io"
+
+// errNoTable reports an answer ListSecretRows cannot build rows from.
+var errNoTable = errors.New("no usable secret table in the response")
+
+// ListSecretRows returns one row per secret in scope without pulling its data:
+// the apiserver counts the keys. Falls back to the full List when it cannot
+// (fake client, no Table support, unexpected columns).
+func ListSecretRows(ctx context.Context, c Clients, s Scope, opts metav1.ListOptions) ([]SecretRow, error) {
+	if raw := (rawSource{c.CoreV1().RESTClient(), "secrets"}); raw.usable() {
+		rows, err := listScoped(ctx, s, opts, func(ctx context.Context, ns string, o metav1.ListOptions, _ func(metav1.ListMeta)) ([]SecretRow, metav1.ListMeta, error) {
+			return secretTablePage(ctx, raw, ns, o)
+		})
+		if !errors.Is(err, errNoTable) {
+			return rows, err
+		}
+	}
+	full, err := ListSecrets(ctx, c, s, opts)
+	if err != nil {
+		return nil, err
+	}
+	rows := make([]SecretRow, len(full))
+	for i := range full {
+		rows[i] = SecretRow{ObjectMeta: full[i].ObjectMeta, Type: string(full[i].Type), Keys: len(full[i].Data)}
+	}
+	return rows, nil
+}
+
+// secretTablePage issues one Table request. includeObject=Metadata is what
+// carries the namespace and creation time, which are not columns.
+func secretTablePage(ctx context.Context, s rawSource, ns string, o metav1.ListOptions) ([]SecretRow, metav1.ListMeta, error) {
+	body, err := s.client.Get().
+		SetHeader("Accept", tableAccept).
+		NamespaceIfScoped(ns, ns != "").
+		Resource(s.resource).
+		VersionedParams(&o, scheme.ParameterCodec).
+		Param("includeObject", string(metav1.IncludeMetadata)).
+		Stream(ctx)
+	if apierrors.IsNotAcceptable(err) {
+		return nil, metav1.ListMeta{}, errNoTable
+	}
+	if err != nil {
+		return nil, metav1.ListMeta{}, err
+	}
+	defer func() { _ = body.Close() }()
+	var t metav1.Table
+	if err := json.NewDecoder(body).Decode(&t); err != nil {
+		if _, notJSON := errors.AsType[*json.SyntaxError](err); notJSON {
+			err = errNoTable
+		}
+		return nil, metav1.ListMeta{}, err
+	}
+	rows, err := secretRows(&t)
+	return rows, t.ListMeta, err
+}
+
+// secretRows converts a Table, finding its columns by name: their order is the
+// server's to change. Anything it cannot read is errNoTable, never a wrong row.
+func secretRows(t *metav1.Table) ([]SecretRow, error) {
+	column := func(name string) int {
+		return slices.IndexFunc(t.ColumnDefinitions, func(d metav1.TableColumnDefinition) bool { return d.Name == name })
+	}
+	typeCol, dataCol := column("Type"), column("Data")
+	if t.Kind != "Table" || typeCol < 0 || dataCol < 0 {
+		return nil, errNoTable
+	}
+	rows := make([]SecretRow, len(t.Rows))
+	for i := range t.Rows {
+		r := &t.Rows[i]
+		if len(r.Cells) <= max(typeCol, dataCol) {
+			return nil, errNoTable
+		}
+		typ, okType := r.Cells[typeCol].(string)
+		keys, okKeys := r.Cells[dataCol].(float64) // encoding/json's only number
+		var obj metav1.PartialObjectMetadata
+		if !okType || !okKeys || json.Unmarshal(r.Object.Raw, &obj) != nil || obj.Name == "" {
+			return nil, errNoTable
+		}
+		// kubectl apply keeps a copy of the data in an annotation: do not hold it.
+		obj.Annotations, obj.ManagedFields = nil, nil
+		rows[i] = SecretRow{ObjectMeta: obj.ObjectMeta, Type: typ, Keys: int(keys)}
+	}
+	return rows, nil
 }
 
 // ListServices returns every service in scope matching opts.

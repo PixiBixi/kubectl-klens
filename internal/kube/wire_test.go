@@ -4,9 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	goruntime "runtime"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -132,6 +135,57 @@ func TestDecodeListTruncated(t *testing.T) {
 		if !errors.Is(err, errTruncated) {
 			t.Errorf("cut at %d/%d: err = %v, want errTruncated", cut, len(body), err)
 		}
+	}
+}
+
+// TestDecodeListLyingLength: an item declaring 2 GiB in a body of a few bytes is
+// a truncation, found without allocating what it declares.
+func TestDecodeListLyingLength(t *testing.T) {
+	body := append([]byte{}, pbMagic...)
+	for range 2 { // the envelope's List, then the List's first item
+		body = append(body, 2<<3|2)
+		body = binary.AppendUvarint(body, math.MaxInt32)
+	}
+	body = append(body, "short"...)
+	var before, after goruntime.MemStats
+	goruntime.ReadMemStats(&before)
+	_, _, err := decodeList[corev1.Pod](bufio.NewReader(bytes.NewReader(body)), 0, nil)
+	goruntime.ReadMemStats(&after)
+	if !errors.Is(err, errTruncated) {
+		t.Errorf("err = %v, want errTruncated", err)
+	}
+	if got := after.TotalAlloc - before.TotalAlloc; got > 4*maxUpfront {
+		t.Errorf("allocated %d bytes for a %d byte body", got, len(body))
+	}
+}
+
+// TestWireReaderRead covers both sides of maxUpfront with a reused buffer: the
+// chunked growth must neither lose nor repeat bytes, nor miscount the offset.
+func TestWireReaderRead(t *testing.T) {
+	sizes := []int{10, 0, maxUpfront, maxUpfront + 1, 7, 5*maxUpfront + 3, 2 * maxUpfront}
+	var src []byte
+	for i, n := range sizes {
+		for j := range n {
+			src = append(src, byte(j%251+i))
+		}
+	}
+	d := wireReader{r: bufio.NewReader(bytes.NewReader(src))}
+	var buf []byte
+	off := 0
+	for i, n := range sizes {
+		var err error
+		if buf, err = d.read(buf, n); err != nil {
+			t.Fatalf("read %d (%d bytes): %v", i, n, err)
+		}
+		if !bytes.Equal(buf, src[off:off+n]) {
+			t.Fatalf("read %d (%d bytes): wrong content", i, n)
+		}
+		if off += n; d.off != off {
+			t.Fatalf("read %d: off = %d, want %d", i, d.off, off)
+		}
+	}
+	if _, err := d.read(buf, 1); !errors.Is(err, errTruncated) {
+		t.Errorf("read past the end: err = %v, want errTruncated", err)
 	}
 }
 

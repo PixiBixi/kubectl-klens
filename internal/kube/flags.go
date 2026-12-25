@@ -20,7 +20,8 @@ const (
 )
 
 // Flags holds the standard kubeconfig-related options shared by all commands,
-// plus optional command-specific options registered via Command.RegisterFlags.
+// plus the command-specific ones. The cli package registers them from its
+// globalFlags and commandFlags tables, then fills the resolved fields.
 type Flags struct {
 	Kubeconfig     string
 	Context        string
