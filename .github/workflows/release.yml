@@ -25,7 +25,7 @@ jobs:
     env:
       # Exact, not '~> v2': goreleaser runs with the signing and krew tokens.
       # renovate: datasource=github-releases depName=goreleaser/goreleaser
-      GORELEASER_VERSION: v2.20.6
+      GORELEASER_VERSION: v2.20.7
     steps:
       # audit, not block: this job's egress (sigstore, syft, the krew-index
       # push) moves with every dependency, and a stale allowlist would fail
